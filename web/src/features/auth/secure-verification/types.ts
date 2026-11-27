@@ -51,6 +51,8 @@ export type SecurityProofScope =
   | 'admin.promotion_star.suspend'
   | 'admin.promotion_star.adjust'
   | 'admin.promotion_star.review'
+  | 'admin.promotion_star.review_batch'
+  | 'admin.promotion_star.auto_review'
 
 /** ManageUser actions that change a user's status or role and need step-up. */
 export type AdminUserManageAction = 'disable' | 'enable' | 'promote' | 'demote'
@@ -110,6 +112,24 @@ export type VerificationOperation =
         expected_updated_at_ms: number
         expected_quota: string
         expected_settled_at_ms: number
+      }
+    }
+  | {
+      scope: 'admin.promotion_star.review_batch'
+      context: {
+        batch_id: number
+        snapshot_hash: string
+        action: 'confirm' | 'exclude'
+        reason: string
+      }
+    }
+  | {
+      scope: 'admin.promotion_star.auto_review'
+      context: {
+        user_id: number
+        enabled: boolean
+        expected_version: number
+        reason: string
       }
     }
   | {

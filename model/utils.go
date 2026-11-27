@@ -24,6 +24,12 @@ const (
 var batchUpdateStores []map[int]int
 var batchUpdateLocks []sync.Mutex
 
+// User-quota metadata shares the delta's lock and snapshot swap. It must never
+// be drained separately: an unrelated flush could otherwise certify an operation
+// whose wallet delta was still queued (or whose batch failed).
+var batchUserQuotaOperations = make(map[int][]*promotionStarWalletOperation)
+var batchUserQuotaOverflow = make(map[int]bool)
+
 func init() {
 	for range BatchUpdateTypeCount {
 		batchUpdateStores = append(batchUpdateStores, make(map[int]int))
@@ -40,9 +46,16 @@ func InitBatchUpdater() {
 	})
 }
 
-func addNewRecord(type_ int, id int, value int) {
+func addNewRecord(type_ int, id int, value int, operations ...*promotionStarWalletOperation) {
 	batchUpdateLocks[type_].Lock()
 	defer batchUpdateLocks[type_].Unlock()
+	if type_ == BatchUpdateTypeUserQuota {
+		for _, operation := range operations {
+			if operation != nil {
+				batchUserQuotaOperations[id] = append(batchUserQuotaOperations[id], operation)
+			}
+		}
+	}
 	old, ok := batchUpdateStores[type_][id]
 	if !ok {
 		batchUpdateStores[type_][id] = value
@@ -52,6 +65,11 @@ func addNewRecord(type_ int, id int, value int) {
 	sum := old + value
 	if (value > 0 && sum < old) || (value < 0 && sum > old) {
 		common.SysError(common.LogText("batch update overflow: type=%d id=%d old=%d value=%d", type_, id, old, value))
+		if type_ == BatchUpdateTypeUserQuota {
+			// This flag remains set even if later additions undo saturation. No
+			// operation in an inexact aggregate can receive reliable evidence.
+			batchUserQuotaOverflow[id] = true
+		}
 		if value > 0 {
 			sum = math.MaxInt
 		} else {
@@ -80,10 +98,16 @@ func batchUpdate() {
 
 	common.SysLog(common.LogText("batch update started"))
 	stores := make([]map[int]int, BatchUpdateTypeCount)
+	var userOperations map[int][]*promotionStarWalletOperation
+	var userOverflow map[int]bool
 	for i := range BatchUpdateTypeCount {
 		batchUpdateLocks[i].Lock()
 		stores[i] = batchUpdateStores[i]
 		batchUpdateStores[i] = make(map[int]int)
+		if i == BatchUpdateTypeUserQuota {
+			userOperations, batchUserQuotaOperations = batchUserQuotaOperations, make(map[int][]*promotionStarWalletOperation)
+			userOverflow, batchUserQuotaOverflow = batchUserQuotaOverflow, make(map[int]bool)
+		}
 		batchUpdateLocks[i].Unlock()
 	}
 
@@ -119,7 +143,12 @@ func batchUpdate() {
 		userIDs[key] = struct{}{}
 	}
 	for key := range userIDs {
-		updateUserQuotaUsedQuotaAndRequestCount(key, userQuotaStore[key], usedQuotaStore[key], requestCountStore[key])
+		operations := userOperations[key]
+		if userOverflow[key] {
+			promotionStarInvalidateWalletOperations(operations, "Wallet batch accumulation overflowed")
+			operations = nil
+		}
+		updateUserQuotaUsedQuotaAndRequestCount(key, userQuotaStore[key], usedQuotaStore[key], requestCountStore[key], operations...)
 	}
 	common.SysLog(common.LogText("batch update finished"))
 }

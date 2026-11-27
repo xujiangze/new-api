@@ -56,9 +56,9 @@ func finishPromotionWalletConsumption(key string, quota int, fundingApplied bool
 	}
 	state, evidence := model.PromotionStarEventPending, ""
 	if !fundingApplied {
-		state, evidence = model.PromotionStarEventReview, "Wallet settlement was not confirmed"
+		state, evidence = model.PromotionStarEventReview, model.PromotionStarEvidenceSettlementUnconfirmed
 	} else if common.BatchUpdateEnabled {
-		state, evidence = model.PromotionStarEventReview, "Wallet batch updates require reconciliation"
+		state, evidence = model.PromotionStarEventReview, model.PromotionStarEvidenceBatchUpdate
 	}
 	if quota == 0 && fundingApplied && !common.BatchUpdateEnabled {
 		state = model.PromotionStarEventIgnored
@@ -74,7 +74,7 @@ func finishPromotionWalletConsumption(key string, quota int, fundingApplied bool
 	_, err = model.FinalizePromotionStarEvent(nil, key, finalization)
 	if errors.Is(err, model.ErrPromotionStarOriginalUnsettled) && event.Kind == model.PromotionStarKindRefund {
 		finalization.State = model.PromotionStarEventReview
-		finalization.InternalEvidence = "Original consumption requires reconciliation before its refund"
+		finalization.InternalEvidence = model.PromotionStarEvidenceOriginalInReview
 		_, err = model.FinalizePromotionStarEvent(nil, key, finalization)
 	}
 	if err != nil {
@@ -82,12 +82,14 @@ func finishPromotionWalletConsumption(key string, quota int, fundingApplied bool
 	}
 }
 
-func recordPromotionRelaySettlement(info *relaycommon.RelayInfo, quota int, fundingApplied bool) {
+func recordPromotionRelaySettlement(info *relaycommon.RelayInfo, quota int, fundingApplied bool, trace *model.PromotionStarFundingTrace) {
 	if !model.PromotionStarReady() || info == nil || info.IsChannelTest || info.BillingSource == BillingSourceSubscription {
 		return
 	}
 	key := promotionRelayEventKey(info)
 	if info.RelayFormat == types.RelayFormatOpenAIRealtime {
+		trace.Invalidate(model.PromotionStarReviewRealtime)
+		trace.Seal(quota, false)
 		// The host separately debits response events and its closing summary.
 		// Keep one unresolved fact rather than paying commission on both paths.
 		if _, err := model.FinalizePromotionStarEvent(nil, key, model.PromotionStarFinalizeInput{
@@ -98,6 +100,11 @@ func recordPromotionRelaySettlement(info *relaycommon.RelayInfo, quota int, fund
 		}
 		return
 	}
+	// Seal the complete host funding algorithm, including no-delta settlements.
+	// Token quota adjustments are not proof of a wallet debit.
+	if err := trace.Seal(quota, fundingApplied); err != nil {
+		fundingApplied = false
+	}
 	if info.TaskRelayInfo != nil && info.PublicTaskID != "" {
 		if err := model.RecordPromotionStarReservation(nil, key, strconv.Itoa(max(quota, 0)), fundingApplied && !common.BatchUpdateEnabled); err != nil {
 			common.SysError(common.LogText("promotion task reservation recording failed: %s", err.Error()))
@@ -107,14 +114,38 @@ func recordPromotionRelaySettlement(info *relaycommon.RelayInfo, quota int, fund
 	finishPromotionWalletConsumption(key, quota, fundingApplied)
 }
 
-// RecordPromotionStarTaskCompletion is called only at a terminal task boundary.
-// A task row alone is not proof that its wallet reservation was committed.
-func RecordPromotionStarTaskCompletion(task *model.Task) {
+// beginPromotionTaskCompletion must run before the terminal funding algorithm.
+// Reconstructing it later from a terminal task row would hide a crash between
+// the status CAS and its non-idempotent wallet adjustment.
+func beginPromotionTaskCompletion(task *model.Task) *model.PromotionStarFundingTrace {
+	if task == nil || !model.PromotionStarReady() || task.PrivateData.BillingSource == BillingSourceSubscription {
+		return nil
+	}
+	if task.Status != model.TaskStatusSuccess && task.Status != model.TaskStatusFailure {
+		return nil
+	}
+	key := "task:" + task.TaskID
+	event, err := model.GetPromotionStarEvent(key)
+	if err == nil && event.SettledAtMS > 0 {
+		return nil
+	}
+	return model.NewPromotionStarFundingTrace(key, task.UserId, model.PromotionStarFundingCompletion)
+}
+
+// RecordPromotionStarTaskCompletion records terminal facts. Only callers that
+// witnessed the complete terminal funding algorithm may supply its trace.
+func RecordPromotionStarTaskCompletion(task *model.Task, traces ...*model.PromotionStarFundingTrace) {
 	if task == nil || !model.PromotionStarReady() || task.PrivateData.BillingSource == BillingSourceSubscription {
 		return
 	}
 	if task.Status != model.TaskStatusSuccess && task.Status != model.TaskStatusFailure {
 		return
+	}
+	terminalFundingCaptured := false
+	for _, trace := range traces {
+		if trace != nil {
+			terminalFundingCaptured = trace.Seal(task.Quota, true) == nil
+		}
 	}
 	key := "task:" + task.TaskID
 	event, err := model.GetPromotionStarEvent(key)
@@ -128,7 +159,40 @@ func RecordPromotionStarTaskCompletion(task *model.Task) {
 	if event.State != model.PromotionStarEventProvisional && (event.State != model.PromotionStarEventReview || event.SettledAtMS > 0) {
 		return
 	}
-	finishPromotionWalletConsumption(key, task.Quota, event.ReservationConfirmed && event.State == model.PromotionStarEventProvisional)
+	fundingApplied := event.ReservationConfirmed && event.State == model.PromotionStarEventProvisional
+	if event.AutoReviewPolicyVersion > 0 && !terminalFundingCaptured {
+		fundingApplied = false
+	}
+	finishPromotionWalletConsumption(key, task.Quota, fundingApplied)
+}
+
+// RecordPromotionStarImmediateTaskCompletion binds an inline terminal result to
+// this request's actual wallet barrier, never to its task status alone.
+func RecordPromotionStarImmediateTaskCompletion(info *relaycommon.RelayInfo, task *model.Task) {
+	if info == nil || task == nil || info.IsChannelTest || info.BillingSource == BillingSourceSubscription ||
+		info.RelayFormat == types.RelayFormatOpenAIRealtime || task.TaskID == "" ||
+		(task.Status != model.TaskStatusSuccess && task.Status != model.TaskStatusFailure) {
+		return
+	}
+	session, ok := info.Billing.(*BillingSession)
+	if !ok {
+		RecordPromotionStarTaskCompletion(task)
+		return
+	}
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	funding, ok := session.funding.(*WalletFunding)
+	if !ok || !session.fundingSettled || session.fundingQuota != task.Quota ||
+		session.relayInfo.UserId != task.UserId || promotionRelayEventKey(session.relayInfo) != "task:"+task.TaskID {
+		RecordPromotionStarTaskCompletion(task)
+		return
+	}
+	if funding.trace == nil {
+		RecordPromotionStarTaskCompletion(task)
+		return
+	}
+	trace := beginPromotionTaskCompletion(task)
+	RecordPromotionStarTaskCompletion(task, trace)
 }
 
 func beginPromotionWalletRefund(key string, userID int, quota int) (string, error) {
@@ -142,7 +206,9 @@ func beginPromotionWalletRefund(key string, userID int, quota int) (string, erro
 	if err != nil {
 		return "", err
 	}
-	if original.State != model.PromotionStarEventPending && original.State != model.PromotionStarEventProcessed && original.State != model.PromotionStarEventReview {
+	finalizedIgnored := original.State == model.PromotionStarEventIgnored && original.AutoReviewPolicyVersion > 0 && original.SettledAtMS > 0
+	if original.State != model.PromotionStarEventPending && original.State != model.PromotionStarEventProcessed && !finalizedIgnored &&
+		(original.State != model.PromotionStarEventReview || original.AutoReviewPolicyVersion > 0 && original.SettledAtMS == 0) {
 		return "", nil
 	}
 	refundKey := key + ":refund"
@@ -185,6 +251,14 @@ func RecordPromotionStarMidjourneyCompletion(task *model.Midjourney) {
 		return
 	}
 	if event.State == model.PromotionStarEventProvisional || event.State == model.PromotionStarEventReview && event.SettledAtMS == 0 {
-		finishPromotionWalletConsumption(key, task.Quota, event.ReservationConfirmed && event.State == model.PromotionStarEventProvisional)
+		// Legacy Midjourney has a fixed reservation and no success-time wallet
+		// adjustment. Its explicit success callback completes that empty phase;
+		// the independently sealed reservation must still prove the full debit.
+		trace := model.NewPromotionStarFundingTrace(key, task.UserId, model.PromotionStarFundingCompletion)
+		fundingApplied := event.ReservationConfirmed && event.State == model.PromotionStarEventProvisional
+		if err := trace.Seal(task.Quota, true); err != nil {
+			fundingApplied = false
+		}
+		finishPromotionWalletConsumption(key, task.Quota, fundingApplied)
 	}
 }

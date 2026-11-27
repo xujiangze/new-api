@@ -35,7 +35,7 @@ func RecordPromotionStarReservation(tx *gorm.DB, eventKey, quota string, durable
 		}
 		if !durable {
 			updates["state"] = PromotionStarEventReview
-			updates["review_reason"] = "Wallet reservation requires reconciliation"
+			updates["review_reason"] = PromotionStarReviewReservation
 		}
 		return db.Model(&PromotionStarEvent{}).Where("id = ?", event.ID).Updates(updates).Error
 	})

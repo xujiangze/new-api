@@ -16,15 +16,16 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { Link } from '@tanstack/react-router'
 import type { ColumnDef } from '@tanstack/react-table'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { ErrorState } from '@/components/error-state'
 import { SectionPageLayout } from '@/components/layout/components/section-page-layout'
+import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
@@ -32,31 +33,51 @@ import { formatNumber } from '@/lib/format'
 import { getPromotionProfiles } from './api'
 import { PromotionAccess } from './components/promotion-access'
 import { PromotionAdminDialog } from './components/promotion-admin-dialog'
+import { PromotionAutoReviewDialog } from './components/promotion-auto-review-dialog'
+import { PromotionUserLabel } from './components/promotion-event-cells'
+import { PromotionRecordLookup } from './components/promotion-record-lookup'
 import { PromotionReview } from './components/promotion-review'
-import { PromotionRules } from './components/promotion-rules'
 import { PromotionTable } from './components/promotion-table'
 import { usePromotionQuery } from './hooks/use-promotion-query'
-import { PromotionWorkspace } from './index'
-import type { PromotionAction, PromotionProfile } from './types'
+import type { PromotionManagementSearch } from './lib/admin-view'
+import { promotionTime } from './lib/format'
+import type {
+  PromotionAction,
+  PromotionAdminProfile,
+  PromotionProfile,
+} from './types'
 
 function AdminProfiles() {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const [pagination, setPagination] = useState({ pageIndex: 0, pageSize: 20 })
-  const [selectedId, setSelectedId] = useState<number | null>(null)
   const [dialog, setDialog] = useState<{
     action: PromotionAction
     profile?: PromotionProfile
   } | null>(null)
+  const [autoPolicyProfile, setAutoPolicyProfile] =
+    useState<PromotionAdminProfile | null>(null)
   const params = { p: pagination.pageIndex + 1, page_size: pagination.pageSize }
   const query = usePromotionQuery(['profiles', params], (signal) =>
     getPromotionProfiles(params, signal)
   )
-  const columns: ColumnDef<PromotionProfile>[] = [
+  const columns: ColumnDef<PromotionAdminProfile>[] = [
     {
       accessorKey: 'user_id',
       header: t('User ID'),
       meta: { label: t('User ID'), mobileTitle: true },
+    },
+    {
+      accessorKey: 'username',
+      header: t('Name'),
+      cell: ({ row }) => (
+        <PromotionUserLabel
+          userId={row.original.user_id}
+          username={row.original.username}
+          displayName={row.original.display_name}
+        />
+      ),
+      meta: { label: t('Name') },
     },
     {
       accessorKey: 'status',
@@ -76,6 +97,39 @@ function AdminProfiles() {
       meta: { label: t('Current commission rate') },
     },
     {
+      id: 'auto_review',
+      header: t('Automatic review'),
+      cell: ({ row }) => (
+        <Badge variant='outline'>
+          {row.original.auto_policy?.enabled ? t('Enabled') : t('Disabled')}
+        </Badge>
+      ),
+      meta: { label: t('Automatic review') },
+    },
+    {
+      id: 'auto_review_version',
+      header: t('Policy version'),
+      cell: ({ row }) =>
+        formatNumber(row.original.auto_policy?.version ?? 0, locale),
+      meta: { label: t('Policy version') },
+    },
+    {
+      id: 'auto_review_effective',
+      header: t('Policy effective time'),
+      cell: ({ row }) =>
+        promotionTime(row.original.auto_policy?.effective_at_ms ?? 0, locale),
+      meta: { label: t('Policy effective time') },
+    },
+    {
+      id: 'auto_review_operator',
+      header: t('Policy operator'),
+      cell: ({ row }) => {
+        const operator = row.original.auto_policy?.operator_id ?? 0
+        return operator > 0 ? formatNumber(operator, locale) : '—'
+      },
+      meta: { label: t('Policy operator') },
+    },
+    {
       id: 'actions',
       header: t('Actions'),
       cell: ({ row }) => (
@@ -83,9 +137,15 @@ function AdminProfiles() {
           <Button
             variant='outline'
             size='sm'
-            onClick={() => setSelectedId(row.original.user_id)}
+            render={
+              <Link
+                to='/promotion-star-admin/$userId'
+                params={{ userId: String(row.original.user_id) }}
+                search={{}}
+              />
+            }
           >
-            {t('View summaries')}
+            {t('Promotion Star view')}
           </Button>
           <Button
             variant='outline'
@@ -115,6 +175,13 @@ function AdminProfiles() {
               {t('Re-enable')}
             </Button>
           )}
+          <Button
+            variant='outline'
+            size='sm'
+            onClick={() => setAutoPolicyProfile(row.original)}
+          >
+            {t('Automatic review policy')}
+          </Button>
           <Button
             variant='outline'
             size='sm'
@@ -156,42 +223,12 @@ function AdminProfiles() {
           fetching={query.isFetching}
         />
       )}
-      {selectedId !== null && (
-        <Card>
-          <CardHeader>
-            <CardTitle>
-              {t('Promotion summaries for user {{id}}', { id: selectedId })}
-            </CardTitle>
-          </CardHeader>
-          <CardContent>
-            <Tabs key={selectedId} defaultValue='overview' className='gap-4'>
-              <div className='overflow-x-auto'>
-                <TabsList aria-label={t('Promotion summaries')}>
-                  <TabsTrigger value='overview'>{t('Overview')}</TabsTrigger>
-                  <TabsTrigger value='invitees'>
-                    {t('Direct invitees')}
-                  </TabsTrigger>
-                  <TabsTrigger value='ledger'>
-                    {t('Commission ledger')}
-                  </TabsTrigger>
-                  <TabsTrigger value='rules'>{t('Rule history')}</TabsTrigger>
-                </TabsList>
-              </div>
-              <TabsContent value='overview'>
-                <PromotionWorkspace section='overview' targetId={selectedId} />
-              </TabsContent>
-              <TabsContent value='invitees'>
-                <PromotionWorkspace section='invitees' targetId={selectedId} />
-              </TabsContent>
-              <TabsContent value='ledger'>
-                <PromotionWorkspace section='ledger' targetId={selectedId} />
-              </TabsContent>
-              <TabsContent value='rules'>
-                <PromotionRules userId={selectedId} />
-              </TabsContent>
-            </Tabs>
-          </CardContent>
-        </Card>
+      {autoPolicyProfile && (
+        <PromotionAutoReviewDialog
+          key={autoPolicyProfile.user_id}
+          profile={autoPolicyProfile}
+          onClose={() => setAutoPolicyProfile(null)}
+        />
       )}
       {dialog && (
         <PromotionAdminDialog
@@ -204,7 +241,10 @@ function AdminProfiles() {
   )
 }
 
-export function PromotionStarAdmin() {
+export function PromotionStarAdmin(props: {
+  search: PromotionManagementSearch
+  onSearchChange: (search: PromotionManagementSearch) => void
+}) {
   const { t } = useTranslation()
   return (
     <SectionPageLayout>
@@ -213,20 +253,107 @@ export function PromotionStarAdmin() {
       </SectionPageLayout.Title>
       <SectionPageLayout.Content>
         <PromotionAccess scope='admin'>
-          <Tabs defaultValue='profiles' className='gap-4'>
-            <TabsList aria-label={t('Promotion Star management')}>
-              <TabsTrigger value='profiles'>
-                {t('Promotion profiles')}
-              </TabsTrigger>
-              <TabsTrigger value='review'>{t('Reconciliation')}</TabsTrigger>
-            </TabsList>
-            <TabsContent value='profiles'>
-              <AdminProfiles />
-            </TabsContent>
-            <TabsContent value='review'>
-              <PromotionReview />
-            </TabsContent>
-          </Tabs>
+          <div className='flex flex-col gap-4'>
+            <PromotionRecordLookup />
+            <Tabs
+              value={props.search.tab ?? 'profiles'}
+              onValueChange={(value) =>
+                props.onSearchChange({
+                  ...props.search,
+                  tab: value as PromotionManagementSearch['tab'],
+                })
+              }
+              className='gap-4'
+            >
+              <TabsList aria-label={t('Promotion Star management')}>
+                <TabsTrigger value='profiles'>
+                  {t('Promotion profiles')}
+                </TabsTrigger>
+                <TabsTrigger value='review'>{t('Reconciliation')}</TabsTrigger>
+              </TabsList>
+              <TabsContent value='profiles'>
+                <AdminProfiles />
+              </TabsContent>
+              <TabsContent value='review'>
+                <div className='flex flex-col gap-3'>
+                  {props.search.review_user !== undefined && (
+                    <Alert>
+                      <AlertDescription className='flex flex-wrap items-center justify-between gap-2'>
+                        {t('Reviewing Promotion Star #{{id}}', {
+                          id: props.search.review_user,
+                        })}
+                        <Button
+                          variant='ghost'
+                          size='sm'
+                          onClick={() =>
+                            props.onSearchChange({
+                              ...props.search,
+                              tab: 'review',
+                              review_user: undefined,
+                              review_batch: undefined,
+                            })
+                          }
+                        >
+                          {t('Clear filter')}
+                        </Button>
+                      </AlertDescription>
+                    </Alert>
+                  )}
+                  <PromotionReview
+                    batchId={props.search.review_batch}
+                    onBatchIdChange={(batchId) =>
+                      props.onSearchChange({
+                        ...props.search,
+                        tab: 'review',
+                        review_batch: batchId,
+                      })
+                    }
+                    filters={{
+                      ...(props.search.review_user !== undefined && {
+                        user_id: props.search.review_user,
+                      }),
+                      ...(props.search.review_invitee !== undefined && {
+                        invitee_user_id: props.search.review_invitee,
+                      }),
+                      ...(props.search.review_start_date && {
+                        start_date: props.search.review_start_date,
+                      }),
+                      ...(props.search.review_end_date && {
+                        end_date: props.search.review_end_date,
+                      }),
+                      ...(props.search.review_kind && {
+                        kind: props.search.review_kind,
+                      }),
+                      ...(props.search.review_source && {
+                        source: props.search.review_source,
+                      }),
+                      ...(props.search.review_reason && {
+                        reason: props.search.review_reason,
+                      }),
+                      ...(props.search.review_state && {
+                        state: props.search.review_state,
+                      }),
+                    }}
+                    onFiltersChange={(filters) =>
+                      props.onSearchChange({
+                        ...props.search,
+                        tab: 'review',
+                        review_user: filters.user_id,
+                        review_invitee: filters.invitee_user_id,
+                        review_start_date: filters.start_date,
+                        review_end_date: filters.end_date,
+                        review_kind: filters.kind,
+                        review_source: filters.source,
+                        review_reason: filters.reason,
+                        review_state: filters.state,
+                        review_batch: undefined,
+                      })
+                    }
+                  />
+                </div>
+              </TabsContent>
+            </Tabs>
+          </div>
         </PromotionAccess>
       </SectionPageLayout.Content>
     </SectionPageLayout>

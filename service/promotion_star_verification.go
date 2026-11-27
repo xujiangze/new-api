@@ -10,11 +10,13 @@ import (
 )
 
 const (
-	VerificationScopePromotionStarGrant   = "admin.promotion_star.grant"
-	VerificationScopePromotionStarRate    = "admin.promotion_star.rate"
-	VerificationScopePromotionStarSuspend = "admin.promotion_star.suspend"
-	VerificationScopePromotionStarAdjust  = "admin.promotion_star.adjust"
-	VerificationScopePromotionStarReview  = "admin.promotion_star.review"
+	VerificationScopePromotionStarGrant       = "admin.promotion_star.grant"
+	VerificationScopePromotionStarRate        = "admin.promotion_star.rate"
+	VerificationScopePromotionStarSuspend     = "admin.promotion_star.suspend"
+	VerificationScopePromotionStarAdjust      = "admin.promotion_star.adjust"
+	VerificationScopePromotionStarReview      = "admin.promotion_star.review"
+	VerificationScopePromotionStarReviewBatch = "admin.promotion_star.review_batch"
+	VerificationScopePromotionStarAutoReview  = "admin.promotion_star.auto_review"
 )
 
 // Promotion Star proofs name the managed account and every mutable input. The
@@ -47,10 +49,25 @@ type PromotionStarReviewContext struct {
 	ExpectedSettledAtMS int64  `json:"expected_settled_at_ms"`
 }
 
+type PromotionStarReviewBatchContext struct {
+	BatchID      int64  `json:"batch_id"`
+	SnapshotHash string `json:"snapshot_hash"`
+	Action       string `json:"action"`
+	Reason       string `json:"reason"`
+}
+
+type PromotionStarAutoReviewContext struct {
+	UserID          int    `json:"user_id"`
+	Enabled         bool   `json:"enabled"`
+	ExpectedVersion int64  `json:"expected_version"`
+	Reason          string `json:"reason"`
+}
+
 func isPromotionStarVerificationScope(scope string) bool {
 	switch scope {
 	case VerificationScopePromotionStarGrant, VerificationScopePromotionStarRate,
-		VerificationScopePromotionStarSuspend, VerificationScopePromotionStarAdjust, VerificationScopePromotionStarReview:
+		VerificationScopePromotionStarSuspend, VerificationScopePromotionStarAdjust, VerificationScopePromotionStarReview,
+		VerificationScopePromotionStarReviewBatch, VerificationScopePromotionStarAutoReview:
 		return true
 	default:
 		return false
@@ -58,6 +75,34 @@ func isPromotionStarVerificationScope(scope string) bool {
 }
 
 func promotionStarVerificationContext(scope string, fields map[string]json.RawMessage) (any, error) {
+	if scope == VerificationScopePromotionStarReviewBatch {
+		var context PromotionStarReviewBatchContext
+		if len(fields) != 4 || common.GetJsonType(fields["batch_id"]) != "number" || common.GetJsonType(fields["snapshot_hash"]) != "string" ||
+			common.GetJsonType(fields["action"]) != "string" || common.GetJsonType(fields["reason"]) != "string" ||
+			common.Unmarshal(fields["batch_id"], &context.BatchID) != nil || common.Unmarshal(fields["snapshot_hash"], &context.SnapshotHash) != nil ||
+			common.Unmarshal(fields["action"], &context.Action) != nil || common.Unmarshal(fields["reason"], &context.Reason) != nil ||
+			context.BatchID <= 0 || len(context.SnapshotHash) != 64 || (context.Action != "confirm" && context.Action != "exclude") ||
+			strings.TrimSpace(context.Reason) == "" || utf8.RuneCountInString(context.Reason) > 500 {
+			return nil, ErrVerificationContextInvalid
+		}
+		for _, digit := range context.SnapshotHash {
+			if !(digit >= '0' && digit <= '9' || digit >= 'a' && digit <= 'f') {
+				return nil, ErrVerificationContextInvalid
+			}
+		}
+		return context, nil
+	}
+	if scope == VerificationScopePromotionStarAutoReview {
+		var context PromotionStarAutoReviewContext
+		if len(fields) != 4 || common.GetJsonType(fields["user_id"]) != "number" || common.GetJsonType(fields["enabled"]) != "boolean" ||
+			common.GetJsonType(fields["expected_version"]) != "number" || common.GetJsonType(fields["reason"]) != "string" ||
+			common.Unmarshal(fields["user_id"], &context.UserID) != nil || common.Unmarshal(fields["enabled"], &context.Enabled) != nil ||
+			common.Unmarshal(fields["expected_version"], &context.ExpectedVersion) != nil || common.Unmarshal(fields["reason"], &context.Reason) != nil ||
+			context.UserID <= 0 || context.ExpectedVersion < 0 || strings.TrimSpace(context.Reason) == "" || utf8.RuneCountInString(context.Reason) > 500 {
+			return nil, ErrVerificationContextInvalid
+		}
+		return context, nil
+	}
 	if scope == VerificationScopePromotionStarReview {
 		var context PromotionStarReviewContext
 		if len(fields) != 6 || common.GetJsonType(fields["event_key"]) != "string" ||

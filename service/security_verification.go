@@ -260,7 +260,8 @@ func BindVerificationOperation(operation VerificationOperation) (VerificationBin
 		}
 		normalized = context
 	case VerificationScopePromotionStarGrant, VerificationScopePromotionStarRate,
-		VerificationScopePromotionStarSuspend, VerificationScopePromotionStarAdjust, VerificationScopePromotionStarReview:
+		VerificationScopePromotionStarSuspend, VerificationScopePromotionStarAdjust, VerificationScopePromotionStarReview,
+		VerificationScopePromotionStarReviewBatch, VerificationScopePromotionStarAutoReview:
 		var err error
 		normalized, err = promotionStarVerificationContext(operation.Scope, fields)
 		if err != nil {
@@ -339,7 +340,8 @@ func securityVerificationPolicy(scope string, state model.UserVerificationState)
 		VerificationScopeAdminUserManage, VerificationScopeAdminUserPasskeyReset,
 		VerificationScopeAdminUserTwoFADisable, VerificationScopeAdminUserBindingClear,
 		VerificationScopePromotionStarGrant, VerificationScopePromotionStarRate, VerificationScopePromotionStarSuspend,
-		VerificationScopePromotionStarAdjust, VerificationScopePromotionStarReview:
+		VerificationScopePromotionStarAdjust, VerificationScopePromotionStarReview,
+		VerificationScopePromotionStarReviewBatch, VerificationScopePromotionStarAutoReview:
 		if scope == VerificationScopeAccountDelete && state.Role == common.RoleRootUser {
 			return nil, ErrVerificationForbidden
 		}
@@ -406,7 +408,8 @@ func GetVerificationRequirements(identity AuthIdentity, scope string) (*Verifica
 				VerificationScopeAdminUserManage, VerificationScopeAdminUserPasskeyReset,
 				VerificationScopeAdminUserTwoFADisable, VerificationScopeAdminUserBindingClear,
 				VerificationScopePromotionStarGrant, VerificationScopePromotionStarRate, VerificationScopePromotionStarSuspend,
-				VerificationScopePromotionStarAdjust, VerificationScopePromotionStarReview:
+				VerificationScopePromotionStarAdjust, VerificationScopePromotionStarReview,
+				VerificationScopePromotionStarReviewBatch, VerificationScopePromotionStarAutoReview:
 				methods[i].Available, methods[i].Reason = false, "Password authentication is disabled."
 			}
 		}

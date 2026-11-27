@@ -63,7 +63,12 @@ func promotionStarBillingTestDB(t *testing.T) (*gorm.DB, model.User, model.User)
 		common.RedisEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled = oldRedis, oldBatch, oldLogging
 		require.NoError(t, sqlDB.Close())
 	})
-	for _, table := range []any{&model.PromotionStarDaily{}, &model.PromotionStarLedgerEntry{}, &model.PromotionStarEvent{}, &model.PromotionStarRule{}, &model.PromotionStarProfile{}, &model.Task{}, &model.Midjourney{}, &model.SubscriptionOrder{}, &model.UserSubscription{}, &model.SubscriptionPlan{}, &model.Token{}, &model.User{}, &model.Channel{}, &model.Log{}} {
+	for _, table := range []any{
+		&model.PromotionStarDaily{}, &model.PromotionStarLedgerEntry{}, &model.PromotionStarEvent{}, &model.PromotionStarRule{}, &model.PromotionStarProfile{},
+		&model.PromotionStarAutoPolicy{}, &model.PromotionStarAutoPolicyChange{}, &model.PromotionStarFundingCapture{}, &model.PromotionStarWalletIntent{}, &model.PromotionStarWalletReceipt{},
+		&model.PromotionStarReviewBatch{}, &model.PromotionStarReviewBatchItem{},
+		&model.Task{}, &model.Midjourney{}, &model.SubscriptionOrder{}, &model.UserSubscription{}, &model.SubscriptionPlan{}, &model.Token{}, &model.User{}, &model.Channel{}, &model.Log{},
+	} {
 		require.NoError(t, db.Migrator().DropTable(table))
 		require.NoError(t, db.AutoMigrate(table))
 	}
@@ -183,7 +188,8 @@ func TestPromotionStarBalancePurchaseCountsPriceNotSubscriptionAllowance(t *test
 }
 
 func TestPromotionStarRealtimeSettlementRequiresReconciliation(t *testing.T) {
-	_, promoter, invitee := promotionStarBillingTestDB(t)
+	db, promoter, invitee := promotionStarBillingTestDB(t)
+	require.NoError(t, db.Create(&model.PromotionStarAutoPolicy{UserID: promoter.Id, Enabled: true, Version: 1, EffectiveAtMS: time.Now().UnixMilli()}).Error)
 	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 	ctx.Request = httptest.NewRequest("GET", "/v1/realtime", nil)
 	info := &relaycommon.RelayInfo{UserId: invitee.Id, RequestId: "promotion-realtime", RelayFormat: types.RelayFormatOpenAIRealtime, IsPlayground: true, ForcePreConsume: true, UserSetting: dto.UserSetting{BillingPreference: "wallet_only"}}
@@ -191,6 +197,7 @@ func TestPromotionStarRealtimeSettlementRequiresReconciliation(t *testing.T) {
 	require.NoError(t, PostConsumeQuota(info, 700, 0, false))
 	require.NoError(t, SettleBilling(ctx, info, 700))
 	require.NoError(t, SettleBilling(ctx, info, 700))
+	require.NoError(t, model.ProcessPromotionStarAutoReviews(100))
 	require.NoError(t, model.ProcessPromotionStarEvents(100))
 	summary, err := model.GetPromotionStarSummary(promoter.Id, model.PromotionStarQuery{})
 	require.NoError(t, err)
@@ -248,20 +255,32 @@ func TestPromotionStarIntentFailureKeepsMidjourneyFundingConsistent(t *testing.T
 }
 
 func TestPromotionStarAdditionalWalletFeeUsesIndependentConsumption(t *testing.T) {
-	_, promoter, invitee := promotionStarBillingTestDB(t)
+	db, promoter, invitee := promotionStarBillingTestDB(t)
+	require.NoError(t, db.Create(&model.PromotionStarAutoPolicy{UserID: promoter.Id, Enabled: true, Version: 1, EffectiveAtMS: time.Now().UnixMilli()}).Error)
 	settings := model_setting.GetGrokSettings()
 	previous := *settings
 	settings.ViolationDeductionEnabled, settings.ViolationDeductionAmount = true, 0.001
 	t.Cleanup(func() { *settings = previous })
 	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 	ctx.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
-	info := &relaycommon.RelayInfo{UserId: invitee.Id, RequestId: "promotion-fee", IsPlayground: true, StartTime: time.Now(), PriceData: hosttypes.PriceData{GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}}, ChannelMeta: &relaycommon.ChannelMeta{}}
+	info := &relaycommon.RelayInfo{UserId: invitee.Id, RequestId: "promotion-fee", IsPlayground: true, ForcePreConsume: true, UserSetting: dto.UserSetting{BillingPreference: "wallet_only"}, StartTime: time.Now(), PriceData: hosttypes.PriceData{GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}}, ChannelMeta: &relaycommon.ChannelMeta{}}
+	require.Nil(t, PreConsumeBilling(ctx, 300, info))
+	require.NoError(t, SettleBilling(ctx, info, 300))
 	require.True(t, ChargeViolationFeeIfNeeded(ctx, info, types.NewError(errors.New("upstream policy fee"), types.ErrorCodeViolationFeeGrokCSAM)))
 	require.NoError(t, model.ProcessPromotionStarEvents(100))
 	summary, err := model.GetPromotionStarSummary(promoter.Id, model.PromotionStarQuery{})
 	require.NoError(t, err)
-	assert.Equal(t, "500", summary.ConsumptionQuota)
-	assert.Equal(t, "62.5", summary.NetCommissionQuota)
+	assert.Equal(t, "800", summary.ConsumptionQuota)
+	assert.Equal(t, "100", summary.NetCommissionQuota)
+	for key, delta := range map[string]string{"request:promotion-fee": "-300", "request:promotion-fee:fee": "-500"} {
+		event, err := model.GetPromotionStarEvent(key)
+		require.NoError(t, err)
+		assert.Zero(t, event.FundingInvalidAtMS)
+		var receipts []model.PromotionStarWalletReceipt
+		require.NoError(t, db.Where("event_id = ?", event.ID).Find(&receipts).Error)
+		require.Len(t, receipts, 1, "base charge and fee must not share a trace")
+		assert.Equal(t, delta, receipts[0].Delta)
+	}
 }
 
 func TestPromotionStarRefundPreservesIntentAcrossReviewConfirmation(t *testing.T) {
@@ -316,6 +335,483 @@ func TestPromotionStarMidjourneyBatchCompletionRetainsFinalFacts(t *testing.T) {
 	assert.Equal(t, "1000", event.Quota)
 	assert.Greater(t, event.SettledAtMS, int64(0))
 	assert.Equal(t, promoter.Id, event.PromoterUserID)
+}
+
+func TestPromotionStarServiceWalletTraceCoversTheCompleteFundingCycle(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		reserve       int
+		beforeSubmit  int
+		tokenRollback bool
+		actual        int
+		deltas        []string
+	}{
+		{name: "exact reservation", actual: 500, deltas: []string{"-500"}},
+		{name: "normal reserve and extra settlement debit", reserve: 700, actual: 900, deltas: []string{"-500", "-200", "-200"}},
+		{name: "submit reserve and settlement credit", beforeSubmit: 800, actual: 300, deltas: []string{"-500", "-300", "500"}},
+		{name: "token failure rolls funding back", reserve: 800, tokenRollback: true, actual: 500, deltas: []string{"-500", "-300", "300"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, promoter, invitee := promotionStarBillingTestDB(t)
+			require.NoError(t, db.Create(&model.PromotionStarAutoPolicy{UserID: promoter.Id, Enabled: true, Version: 1, EffectiveAtMS: time.Now().UnixMilli()}).Error)
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
+			info := &relaycommon.RelayInfo{UserId: invitee.Id, RequestId: "full-wallet-cycle", IsPlayground: !tc.tokenRollback, ForcePreConsume: true, UserSetting: dto.UserSetting{BillingPreference: "wallet_only"}}
+			if tc.tokenRollback {
+				token := &model.Token{UserId: invitee.Id, Key: "promotion-reserve-rollback", Status: common.TokenStatusEnabled, RemainQuota: 500}
+				require.NoError(t, db.Create(token).Error)
+				info.TokenId, info.TokenKey = token.Id, token.Key
+			}
+			require.Nil(t, PreConsumeBilling(ctx, 500, info))
+			if tc.reserve > 0 {
+				err := info.Billing.Reserve(tc.reserve)
+				if tc.tokenRollback {
+					require.Error(t, err)
+					assert.Equal(t, 500, info.Billing.GetPreConsumedQuota())
+				} else {
+					require.NoError(t, err)
+				}
+			}
+			if tc.beforeSubmit > 0 {
+				require.NoError(t, info.Billing.ReserveBeforeSubmit(tc.beforeSubmit))
+			}
+			require.NoError(t, SettleBilling(ctx, info, tc.actual))
+			require.NoError(t, SettleBilling(ctx, info, tc.actual))
+			assert.False(t, info.Billing.NeedsRefund(), "even a no-delta settlement commits funding")
+			info.Billing.Refund(ctx)
+
+			event, err := model.GetPromotionStarEvent("request:full-wallet-cycle")
+			require.NoError(t, err)
+			assert.EqualValues(t, 1, event.AutoReviewPolicyVersion)
+			assert.Zero(t, event.FundingInvalidAtMS)
+			var capture model.PromotionStarFundingCapture
+			require.NoError(t, db.Where("event_id = ? AND phase = ?", event.ID, model.PromotionStarFundingCharge).First(&capture).Error)
+			assert.True(t, capture.Successful)
+			assert.Greater(t, capture.SealedAtMS, int64(0))
+			assert.Equal(t, fmt.Sprint(tc.actual), capture.FinalQuota)
+			assert.Equal(t, len(tc.deltas), capture.OperationCount)
+			var receipts []model.PromotionStarWalletReceipt
+			require.NoError(t, db.Where("event_id = ?", event.ID).Find(&receipts).Error)
+			deltas := make([]string, 0, len(receipts))
+			for _, receipt := range receipts {
+				assert.Equal(t, model.PromotionStarFundingCharge, receipt.Phase)
+				assert.Equal(t, invitee.Id, receipt.UserID)
+				deltas = append(deltas, receipt.Delta)
+			}
+			assert.ElementsMatch(t, tc.deltas, deltas, "every actual debit, credit and token-failure rollback has its own receipt")
+			wallet, err := model.GetUserQuota(invitee.Id, true)
+			require.NoError(t, err)
+			assert.Equal(t, 10000-tc.actual, wallet)
+		})
+	}
+}
+
+func TestPromotionStarAutoReviewUsesCommittedServiceReservationReceipts(t *testing.T) {
+	db, promoter, invitee := promotionStarBillingTestDB(t)
+	require.NoError(t, db.Create(&model.PromotionStarAutoPolicy{UserID: promoter.Id, Enabled: true, Version: 1, EffectiveAtMS: time.Now().UnixMilli()}).Error)
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest("POST", "/v1/images/generations", nil)
+	info := &relaycommon.RelayInfo{UserId: invitee.Id, RequestId: "receipt-auto-review", IsPlayground: true, ForcePreConsume: true, UserSetting: dto.UserSetting{BillingPreference: "wallet_only"}}
+	// Without Redis, the atomic reserve commits synchronously even in batch mode.
+	common.BatchUpdateEnabled = true
+	require.Nil(t, PreConsumeBilling(ctx, 500, info))
+	require.NoError(t, info.Billing.ReserveBeforeSubmit(800))
+	require.NoError(t, SettleBilling(ctx, info, 800))
+	event, err := model.GetPromotionStarEvent("request:receipt-auto-review")
+	require.NoError(t, err)
+	assert.Equal(t, model.PromotionStarEventReview, event.State)
+	require.NoError(t, model.ProcessPromotionStarAutoReviews(100))
+	require.NoError(t, model.ProcessPromotionStarAutoReviews(100))
+	require.NoError(t, model.ProcessPromotionStarEvents(100))
+	event, err = model.GetPromotionStarEvent(event.EventKey)
+	require.NoError(t, err)
+	assert.Equal(t, model.PromotionStarEventProcessed, event.State)
+	assert.Greater(t, event.AutoReviewedAtMS, int64(0))
+	summary, err := model.GetPromotionStarSummary(promoter.Id, model.PromotionStarQuery{})
+	require.NoError(t, err)
+	assert.Equal(t, "800", summary.ConsumptionQuota)
+	assert.Equal(t, "100", summary.NetCommissionQuota)
+	wallet, err := model.GetUserQuota(invitee.Id, true)
+	require.NoError(t, err)
+	assert.Equal(t, 9200, wallet, "review processing never executes or repeats funding")
+}
+
+func TestPromotionStarTerminalTaskTraceCoversAdjustmentsAndRefunds(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		actual    int
+		failed    bool
+		immediate bool
+	}{
+		{name: "success without a delta", actual: 500},
+		{name: "success with an additional debit", actual: 800},
+		{name: "success with a partial credit", actual: 300},
+		{name: "terminal failure refunds the reservation", failed: true},
+		{name: "immediate success has an explicit wallet barrier", actual: 500, immediate: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, promoter, invitee := promotionStarBillingTestDB(t)
+			require.NoError(t, db.Create(&model.PromotionStarAutoPolicy{UserID: promoter.Id, Enabled: true, Version: 1, EffectiveAtMS: time.Now().UnixMilli()}).Error)
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx.Request = httptest.NewRequest("POST", "/v1/videos", nil)
+			info := &relaycommon.RelayInfo{UserId: invitee.Id, RequestId: "terminal-trace", IsPlayground: true, ForcePreConsume: true, UserSetting: dto.UserSetting{BillingPreference: "wallet_only"}, TaskRelayInfo: &relaycommon.TaskRelayInfo{PublicTaskID: "terminal-trace"}}
+			require.Nil(t, PreConsumeBilling(ctx, 500, info))
+			common.BatchUpdateEnabled = true
+			require.NoError(t, SettleBilling(ctx, info, 500))
+			common.BatchUpdateEnabled = false
+			task := &model.Task{TaskID: "terminal-trace", UserId: invitee.Id, Quota: 500, Status: model.TaskStatusInProgress, PrivateData: model.TaskPrivateData{BillingSource: BillingSourceWallet}}
+			require.NoError(t, db.Create(task).Error)
+			var completions int64
+			require.NoError(t, db.Model(&model.PromotionStarFundingCapture{}).Where("phase = ?", model.PromotionStarFundingCompletion).Count(&completions).Error)
+			assert.Zero(t, completions, "submission only seals its reservation")
+			fromStatus := task.Status
+			task.Status = model.TaskStatusSuccess
+			if tc.failed {
+				task.Status = model.TaskStatusFailure
+			}
+			won, err := task.UpdateWithStatus(fromStatus)
+			require.NoError(t, err)
+			require.True(t, won)
+			if tc.immediate {
+				RecordPromotionStarImmediateTaskCompletion(info, task)
+				RecordPromotionStarImmediateTaskCompletion(info, task)
+			} else {
+				finalizeTerminalTask(ctx, &mockAdaptor{adjustReturn: tc.actual}, task, &relaycommon.TaskInfo{Status: string(task.Status)})
+			}
+			event, err := model.GetPromotionStarEvent("task:terminal-trace")
+			require.NoError(t, err)
+			assert.Equal(t, fmt.Sprint(tc.actual), event.Quota)
+			assert.Zero(t, event.FundingInvalidAtMS)
+			var captures []model.PromotionStarFundingCapture
+			require.NoError(t, db.Where("event_id = ?", event.ID).Order("id ASC").Find(&captures).Error)
+			require.Len(t, captures, 2)
+			assert.Equal(t, model.PromotionStarFundingReservation, captures[0].Phase)
+			assert.Equal(t, "500", captures[0].FinalQuota)
+			assert.Equal(t, model.PromotionStarFundingCompletion, captures[1].Phase)
+			assert.Equal(t, fmt.Sprint(tc.actual), captures[1].FinalQuota)
+			assert.True(t, captures[1].Successful)
+			assert.Greater(t, captures[1].SealedAtMS, int64(0))
+			var receipts []model.PromotionStarWalletReceipt
+			require.NoError(t, db.Where("event_id = ?", event.ID).Find(&receipts).Error)
+			net := decimal.Zero
+			for _, receipt := range receipts {
+				delta, err := decimal.NewFromString(receipt.Delta)
+				require.NoError(t, err)
+				net = net.Add(delta)
+			}
+			assert.Equal(t, fmt.Sprint(-tc.actual), net.String())
+			require.NoError(t, model.ProcessPromotionStarAutoReviews(100))
+			require.NoError(t, model.ProcessPromotionStarEvents(100))
+			if !tc.failed {
+				event, err = model.GetPromotionStarEvent(event.EventKey)
+				require.NoError(t, err)
+				assert.Equal(t, model.PromotionStarEventProcessed, event.State)
+				original := *event
+				// A later refund is a new funding owner; the original settled
+				// quota and historical eligibility must never be replaced.
+				require.True(t, RefundTaskQuota(ctx, task, "Independent refund after final consumption"))
+				refund, err := model.GetPromotionStarEvent(event.EventKey + ":refund")
+				require.NoError(t, err)
+				var refundCapture model.PromotionStarFundingCapture
+				require.NoError(t, db.Where("event_id = ?", refund.ID).First(&refundCapture).Error)
+				assert.Equal(t, model.PromotionStarFundingRefund, refundCapture.Phase)
+				assert.Equal(t, fmt.Sprint(tc.actual), refundCapture.FinalQuota)
+				assert.True(t, refundCapture.Successful)
+				event, err = model.GetPromotionStarEvent(event.EventKey)
+				require.NoError(t, err)
+				assert.Equal(t, original.Quota, event.Quota)
+				assert.Equal(t, original.SettledAtMS, event.SettledAtMS)
+				assert.Equal(t, original.RuleID, event.RuleID)
+				assert.Equal(t, original.RateBPS, event.RateBPS)
+			}
+			wallet, err := model.GetUserQuota(invitee.Id, true)
+			require.NoError(t, err)
+			assert.Equal(t, 10000, wallet)
+		})
+	}
+}
+
+func TestPromotionStarStatusOnlyCompletionCannotInventTerminalFunding(t *testing.T) {
+	for _, batch := range []bool{false, true} {
+		t.Run(fmt.Sprintf("batch=%t", batch), func(t *testing.T) {
+			db, promoter, invitee := promotionStarBillingTestDB(t)
+			require.NoError(t, db.Create(&model.PromotionStarAutoPolicy{UserID: promoter.Id, Enabled: true, Version: 1, EffectiveAtMS: time.Now().UnixMilli()}).Error)
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx.Request = httptest.NewRequest("POST", "/v1/videos", nil)
+			info := &relaycommon.RelayInfo{UserId: invitee.Id, RequestId: "terminal-crash", IsPlayground: true, ForcePreConsume: true, UserSetting: dto.UserSetting{BillingPreference: "wallet_only"}, TaskRelayInfo: &relaycommon.TaskRelayInfo{PublicTaskID: "terminal-crash"}}
+			require.Nil(t, PreConsumeBilling(ctx, 500, info))
+			common.BatchUpdateEnabled = batch
+			require.NoError(t, SettleBilling(ctx, info, 500))
+			common.BatchUpdateEnabled = false
+			// A status CAS can commit while the process dies before its funding delta.
+			task := &model.Task{TaskID: "terminal-crash", UserId: invitee.Id, Quota: 500, Status: model.TaskStatusSuccess, PrivateData: model.TaskPrivateData{BillingSource: BillingSourceWallet}}
+			require.NoError(t, db.Create(task).Error)
+			RecordPromotionStarTaskCompletion(task)
+			require.NoError(t, model.ProcessPromotionStarAutoReviews(100))
+			event, err := model.GetPromotionStarEvent("task:terminal-crash")
+			require.NoError(t, err)
+			assert.Equal(t, model.PromotionStarEventReview, event.State)
+			assert.Zero(t, event.AutoReviewedAtMS)
+			if !batch {
+				assert.True(t, event.ReservationConfirmed, "a durable reservation alone is not complete terminal funding")
+			}
+			var completions int64
+			require.NoError(t, db.Model(&model.PromotionStarFundingCapture{}).Where("event_id = ? AND phase = ?", event.ID, model.PromotionStarFundingCompletion).Count(&completions).Error)
+			assert.Zero(t, completions)
+		})
+	}
+}
+
+func TestPromotionStarReceiptFailureDoesNotChangeAcceptedTaskFunding(t *testing.T) {
+	for _, phase := range []string{"debit", "refund"} {
+		t.Run(phase, func(t *testing.T) {
+			db, promoter, invitee := promotionStarBillingTestDB(t)
+			require.NoError(t, db.Create(&model.PromotionStarAutoPolicy{UserID: promoter.Id, Enabled: true, Version: 1, EffectiveAtMS: time.Now().UnixMilli()}).Error)
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx.Request = httptest.NewRequest("POST", "/v1/videos", nil)
+			info := &relaycommon.RelayInfo{UserId: invitee.Id, RequestId: "receipt-outage", IsPlayground: true, ForcePreConsume: true, UserSetting: dto.UserSetting{BillingPreference: "wallet_only"}, TaskRelayInfo: &relaycommon.TaskRelayInfo{PublicTaskID: "receipt-outage"}}
+			require.Nil(t, PreConsumeBilling(ctx, 500, info))
+			common.BatchUpdateEnabled = true
+			require.NoError(t, SettleBilling(ctx, info, 500))
+			common.BatchUpdateEnabled = false
+			task := &model.Task{TaskID: "receipt-outage", UserId: invitee.Id, Quota: 500, Status: model.TaskStatusSuccess, PrivateData: model.TaskPrivateData{BillingSource: BillingSourceWallet}}
+			require.NoError(t, db.Create(task).Error)
+			const callback = "promotion_receipt_store_outage"
+			require.NoError(t, db.Callback().Create().Before("gorm:create").Register(callback, func(tx *gorm.DB) {
+				if tx.Statement.Table == "promo_service_promotion_star_wallet_receipts" {
+					tx.AddError(errors.New("receipt store unavailable"))
+				}
+			}))
+			t.Cleanup(func() { require.NoError(t, db.Callback().Create().Remove(callback)) })
+			wantQuota, wantWallet := 800, 9200
+			if phase == "refund" {
+				task.Status = model.TaskStatusFailure
+				require.True(t, RefundTaskQuota(ctx, task, "Accepted refund despite receipt outage"))
+				wantQuota, wantWallet = 0, 10000
+			} else {
+				RecalculateTaskQuota(ctx, task, 800, common.NewMessage("Accepted extra charge despite receipt outage"))
+			}
+			var stored model.Task
+			require.NoError(t, db.First(&stored, task.ID).Error)
+			assert.Equal(t, wantQuota, stored.Quota)
+			wallet, err := model.GetUserQuota(invitee.Id, true)
+			require.NoError(t, err)
+			assert.Equal(t, wantWallet, wallet)
+			require.NoError(t, model.ProcessPromotionStarAutoReviews(100))
+			event, err := model.GetPromotionStarEvent("task:receipt-outage")
+			require.NoError(t, err)
+			assert.Zero(t, event.AutoReviewedAtMS)
+			assert.Greater(t, event.FundingInvalidAtMS, int64(0))
+		})
+	}
+}
+
+func TestPromotionStarAsyncRefundSealsOnlyAfterActualWalletCredit(t *testing.T) {
+	db, promoter, invitee := promotionStarBillingTestDB(t)
+	require.NoError(t, db.Create(&model.PromotionStarAutoPolicy{UserID: promoter.Id, Enabled: true, Version: 1, EffectiveAtMS: time.Now().UnixMilli()}).Error)
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
+	token := &model.Token{UserId: invitee.Id, Key: "promotion-async-refund", Status: common.TokenStatusEnabled, RemainQuota: 1000}
+	require.NoError(t, db.Create(token).Error)
+	info := &relaycommon.RelayInfo{UserId: invitee.Id, TokenId: token.Id, TokenKey: token.Key, RequestId: "async-refund-trace", ForcePreConsume: true, UserSetting: dto.UserSetting{BillingPreference: "wallet_only"}}
+	require.Nil(t, PreConsumeBilling(ctx, 500, info))
+	event, err := model.GetPromotionStarEvent("request:async-refund-trace")
+	require.NoError(t, err)
+	creditStarted := make(chan struct{}, 1)
+	releaseCredit := make(chan struct{})
+	refundFinished := make(chan struct{}, 1)
+	const beforeCallback = "promotion_async_credit_barrier"
+	const afterCallback = "promotion_async_refund_finished"
+	require.NoError(t, db.Callback().Update().Before("gorm:update").Register(beforeCallback, func(tx *gorm.DB) {
+		if tx.Statement.Table == "promo_service_users" {
+			creditStarted <- struct{}{}
+			<-releaseCredit
+		}
+	}))
+	require.NoError(t, db.Callback().Update().After("gorm:commit_or_rollback_transaction").Register(afterCallback, func(tx *gorm.DB) {
+		if tx.Statement.Table == "promo_service_tokens" && tx.Error == nil {
+			refundFinished <- struct{}{}
+		}
+	}))
+	t.Cleanup(func() {
+		require.NoError(t, db.Callback().Update().Remove(beforeCallback))
+		require.NoError(t, db.Callback().Update().Remove(afterCallback))
+	})
+	info.Billing.Refund(ctx)
+	info.Billing.Refund(ctx)
+	select {
+	case <-creditStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("asynchronous wallet credit did not start")
+	}
+	var capture model.PromotionStarFundingCapture
+	err = db.Where("event_id = ?", event.ID).First(&capture).Error
+	if err == nil {
+		assert.Zero(t, capture.SealedAtMS, "Refund returning is not a wallet completion barrier")
+		assert.False(t, capture.Successful)
+	}
+	close(releaseCredit)
+	select {
+	case <-refundFinished:
+	case <-time.After(5 * time.Second):
+		t.Fatal("asynchronous refund did not finish")
+	}
+	require.NoError(t, err)
+	require.NoError(t, db.Where("event_id = ?", event.ID).First(&capture).Error)
+	assert.True(t, capture.Successful)
+	assert.Greater(t, capture.SealedAtMS, int64(0))
+	assert.Equal(t, "0", capture.FinalQuota)
+	var receipts []model.PromotionStarWalletReceipt
+	require.NoError(t, db.Where("event_id = ?", event.ID).Find(&receipts).Error)
+	require.Len(t, receipts, 2)
+	assert.ElementsMatch(t, []string{"-500", "500"}, []string{receipts[0].Delta, receipts[1].Delta})
+	wallet, err := model.GetUserQuota(invitee.Id, true)
+	require.NoError(t, err)
+	assert.Equal(t, 10000, wallet)
+}
+
+func TestPromotionStarLegacySettlementCannotCertifyUnknownPreconsumption(t *testing.T) {
+	for _, preConsumed := range []int{0, 500} {
+		t.Run(fmt.Sprintf("pre_consumed=%d", preConsumed), func(t *testing.T) {
+			db, promoter, invitee := promotionStarBillingTestDB(t)
+			require.NoError(t, db.Create(&model.PromotionStarAutoPolicy{UserID: promoter.Id, Enabled: true, Version: 1, EffectiveAtMS: time.Now().UnixMilli()}).Error)
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
+			info := &relaycommon.RelayInfo{UserId: invitee.Id, RequestId: "legacy-receipt", FinalPreConsumedQuota: preConsumed, IsPlayground: true}
+			require.NoError(t, SettleBilling(ctx, info, 800))
+			event, err := model.GetPromotionStarEvent("request:legacy-receipt")
+			require.NoError(t, err)
+			if preConsumed == 0 {
+				assert.Zero(t, event.FundingInvalidAtMS)
+				var capture model.PromotionStarFundingCapture
+				require.NoError(t, db.Where("event_id = ?", event.ID).First(&capture).Error)
+				assert.True(t, capture.Successful)
+				assert.Equal(t, "800", capture.FinalQuota)
+			} else {
+				assert.Greater(t, event.FundingInvalidAtMS, int64(0), "a delta receipt cannot prove an unobserved earlier debit")
+				assert.Equal(t, model.PromotionStarEventReview, event.State)
+			}
+			wallet, err := model.GetUserQuota(invitee.Id, true)
+			require.NoError(t, err)
+			assert.Equal(t, 10000-(800-preConsumed), wallet)
+		})
+	}
+}
+
+func TestPromotionStarMidjourneyReceiptsProveReservationAndIndependentRefund(t *testing.T) {
+	db, promoter, invitee := promotionStarBillingTestDB(t)
+	require.NoError(t, db.Create(&model.PromotionStarAutoPolicy{UserID: promoter.Id, Enabled: true, Version: 1, EffectiveAtMS: time.Now().UnixMilli()}).Error)
+	task := &model.Midjourney{UserId: invitee.Id, MjId: "mj-wallet-receipts", Quota: 500, Status: "IN_PROGRESS"}
+	require.NoError(t, db.Create(task).Error)
+	funded, err := SettleMidjourneyTaskBilling(&relaycommon.RelayInfo{UserId: invitee.Id, IsPlayground: true}, task, true)
+	require.NoError(t, err)
+	require.True(t, funded)
+	key := fmt.Sprintf("midjourney:%d", task.Id)
+	event, err := model.GetPromotionStarEvent(key)
+	require.NoError(t, err)
+	var reservation model.PromotionStarFundingCapture
+	require.NoError(t, db.Where("event_id = ? AND phase = ?", event.ID, model.PromotionStarFundingReservation).First(&reservation).Error)
+	assert.True(t, reservation.Successful)
+	assert.Equal(t, "500", reservation.FinalQuota)
+	task.Status = "SUCCESS"
+	require.NoError(t, task.Update())
+	RecordPromotionStarMidjourneyCompletion(task)
+	var completion model.PromotionStarFundingCapture
+	require.NoError(t, db.Where("event_id = ? AND phase = ?", event.ID, model.PromotionStarFundingCompletion).First(&completion).Error)
+	assert.True(t, completion.Successful)
+	assert.Zero(t, completion.OperationCount)
+	assert.Equal(t, "500", completion.FinalQuota)
+	require.True(t, RefundMidjourneyQuota(context.Background(), task, "Refund legacy task"))
+	refund, err := model.GetPromotionStarEvent(key + ":refund")
+	require.NoError(t, err)
+	var refundCapture model.PromotionStarFundingCapture
+	require.NoError(t, db.Where("event_id = ?", refund.ID).First(&refundCapture).Error)
+	assert.True(t, refundCapture.Successful)
+	assert.Equal(t, model.PromotionStarFundingRefund, refundCapture.Phase)
+	assert.Equal(t, "500", refundCapture.FinalQuota)
+	wallet, err := model.GetUserQuota(invitee.Id, true)
+	require.NoError(t, err)
+	assert.Equal(t, 10000, wallet)
+}
+
+func TestPromotionStarTaskQuotaWriteFailureNeverSealsTerminalFunding(t *testing.T) {
+	db, promoter, invitee := promotionStarBillingTestDB(t)
+	require.NoError(t, db.Create(&model.PromotionStarAutoPolicy{UserID: promoter.Id, Enabled: true, Version: 1, EffectiveAtMS: time.Now().UnixMilli()}).Error)
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest("POST", "/v1/videos", nil)
+	info := &relaycommon.RelayInfo{UserId: invitee.Id, RequestId: "quota-write-failure", IsPlayground: true, ForcePreConsume: true, UserSetting: dto.UserSetting{BillingPreference: "wallet_only"}, TaskRelayInfo: &relaycommon.TaskRelayInfo{PublicTaskID: "quota-write-failure"}}
+	require.Nil(t, PreConsumeBilling(ctx, 500, info))
+	common.BatchUpdateEnabled = true
+	require.NoError(t, SettleBilling(ctx, info, 500))
+	common.BatchUpdateEnabled = false
+	task := &model.Task{TaskID: "quota-write-failure", UserId: invitee.Id, Quota: 500, Status: model.TaskStatusSuccess, PrivateData: model.TaskPrivateData{BillingSource: BillingSourceWallet}}
+	require.NoError(t, db.Create(task).Error)
+	const callback = "promotion_task_quota_write_outage"
+	require.NoError(t, db.Callback().Update().Before("gorm:update").Register(callback, func(tx *gorm.DB) {
+		if tx.Statement.Table == "promo_service_tasks" {
+			tx.AddError(errors.New("task quota write unavailable"))
+		}
+	}))
+	t.Cleanup(func() { require.NoError(t, db.Callback().Update().Remove(callback)) })
+	finalizeTerminalTask(ctx, &mockAdaptor{adjustReturn: 800}, task, &relaycommon.TaskInfo{Status: model.TaskStatusSuccess})
+	wallet, err := model.GetUserQuota(invitee.Id, true)
+	require.NoError(t, err)
+	assert.Equal(t, 9200, wallet, "the accepted debit is neither undone nor retried")
+	var stored model.Task
+	require.NoError(t, db.First(&stored, task.ID).Error)
+	assert.Equal(t, 500, stored.Quota)
+	event, err := model.GetPromotionStarEvent("task:quota-write-failure")
+	require.NoError(t, err)
+	assert.Equal(t, "800", event.Quota, "preserve observed final facts for manual reconciliation")
+	assert.Greater(t, event.FundingInvalidAtMS, int64(0))
+	var completion model.PromotionStarFundingCapture
+	require.NoError(t, db.Where("event_id = ? AND phase = ?", event.ID, model.PromotionStarFundingCompletion).First(&completion).Error)
+	assert.Zero(t, completion.SealedAtMS)
+	assert.True(t, completion.Invalid)
+	require.NoError(t, model.ProcessPromotionStarAutoReviews(100))
+	event, err = model.GetPromotionStarEvent(event.EventKey)
+	require.NoError(t, err)
+	assert.Equal(t, model.PromotionStarEventReview, event.State)
+	assert.Zero(t, event.AutoReviewedAtMS)
+}
+
+func TestPromotionStarTokenSettlementFailureDoesNotEraseWalletProof(t *testing.T) {
+	db, promoter, invitee := promotionStarBillingTestDB(t)
+	require.NoError(t, db.Create(&model.PromotionStarAutoPolicy{UserID: promoter.Id, Enabled: true, Version: 1, EffectiveAtMS: time.Now().UnixMilli()}).Error)
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest("POST", "/v1/videos", nil)
+	token := &model.Token{UserId: invitee.Id, Key: "promotion-token-settle-failure", Status: common.TokenStatusEnabled, RemainQuota: 1000}
+	require.NoError(t, db.Create(token).Error)
+	info := &relaycommon.RelayInfo{UserId: invitee.Id, TokenId: token.Id, TokenKey: token.Key, RequestId: "token-settle-failure", ForcePreConsume: true, UserSetting: dto.UserSetting{BillingPreference: "wallet_only"}, TaskRelayInfo: &relaycommon.TaskRelayInfo{PublicTaskID: "token-settle-failure"}}
+	require.Nil(t, PreConsumeBilling(ctx, 500, info))
+	const callback = "promotion_token_settlement_outage"
+	require.NoError(t, db.Callback().Update().Before("gorm:update").Register(callback, func(tx *gorm.DB) {
+		if tx.Statement.Table == "promo_service_tokens" {
+			tx.AddError(errors.New("token adjustment unavailable"))
+		}
+	}))
+	t.Cleanup(func() { require.NoError(t, db.Callback().Update().Remove(callback)) })
+	require.Error(t, SettleBilling(ctx, info, 800))
+	assert.False(t, info.Billing.NeedsRefund())
+	info.Billing.Refund(ctx)
+	task := &model.Task{TaskID: "token-settle-failure", UserId: invitee.Id, Quota: 800, Status: model.TaskStatusSuccess, PrivateData: model.TaskPrivateData{BillingSource: BillingSourceWallet, TokenId: token.Id}}
+	require.NoError(t, db.Create(task).Error)
+	RecordPromotionStarImmediateTaskCompletion(info, task)
+	RecordPromotionStarImmediateTaskCompletion(info, task)
+	event, err := model.GetPromotionStarEvent("task:token-settle-failure")
+	require.NoError(t, err)
+	assert.Zero(t, event.FundingInvalidAtMS)
+	var captures []model.PromotionStarFundingCapture
+	require.NoError(t, db.Where("event_id = ?", event.ID).Find(&captures).Error)
+	require.Len(t, captures, 2)
+	for _, capture := range captures {
+		assert.True(t, capture.Successful)
+		assert.Greater(t, capture.SealedAtMS, int64(0))
+		assert.Equal(t, "800", capture.FinalQuota)
+	}
+	wallet, err := model.GetUserQuota(invitee.Id, true)
+	require.NoError(t, err)
+	assert.Equal(t, 9200, wallet)
 }
 
 // The configured DSNs must point at isolated test databases. Each dialect runs

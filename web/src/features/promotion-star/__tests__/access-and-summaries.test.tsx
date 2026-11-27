@@ -18,6 +18,13 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  RouterProvider,
+} from '@tanstack/react-router'
+import {
   act,
   cleanup,
   render,
@@ -32,6 +39,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { api } from '@/lib/api'
 import { useAuthStore } from '@/stores/auth-store'
 
+import { PromotionStarView } from '../admin-view'
 import { PromotionAccess } from '../components/promotion-access'
 import {
   PromotionInvitees,
@@ -39,7 +47,8 @@ import {
 } from '../components/promotion-records'
 import { PromotionSummary } from '../components/promotion-summary'
 import { canViewPromotion, requirePromotionAccess } from '../lib/access'
-import type { PromotionOverview } from '../types'
+import { promotionAdminViewSearch } from '../lib/admin-view'
+import type { PromotionAdminProfile, PromotionOverview } from '../types'
 
 const filters = { start_date: '2026-11-01', end_date: '2026-11-22' }
 const totals = {
@@ -59,7 +68,56 @@ const profile = {
   first_activated_at_ms: 1,
   current_rule_id: 3,
 }
+const adminProfile: PromotionAdminProfile = {
+  ...profile,
+  username: 'target-seven',
+  display_name: 'Target Seven',
+  user_deleted: false,
+}
 let client: QueryClient
+
+async function renderPromotionView(path: string) {
+  const root = createRootRoute()
+  const auth = createRoute({ getParentRoute: () => root, id: '_authenticated' })
+  const management = createRoute({
+    getParentRoute: () => auth,
+    path: '/promotion-star-admin/',
+  })
+  const page = createRoute({
+    getParentRoute: () => auth,
+    path: '/promotion-star-admin/$userId',
+    validateSearch: promotionAdminViewSearch,
+  })
+  const router = createRouter({
+    routeTree: root.addChildren([
+      auth.addChildren([
+        management,
+        page.update({
+          component: function PromotionViewRoute() {
+            const params = page.useParams()
+            const search = page.useSearch()
+            const navigate = page.useNavigate()
+            return (
+              <PromotionStarView
+                userId={Number(params.userId)}
+                search={search}
+                onSearchChange={(next) => void navigate({ search: next })}
+              />
+            )
+          },
+        }),
+      ]),
+    ]),
+    history: createMemoryHistory({ initialEntries: [path] }),
+  })
+  await router.load()
+  render(
+    <QueryClientProvider client={client}>
+      <RouterProvider router={router} />
+    </QueryClientProvider>
+  )
+  return router
+}
 
 function renderFeature(
   children: React.ReactNode,
@@ -312,6 +370,349 @@ it('ledger keeps the summary grain and does not expose individual request drilld
   expect(within(row).getByText('12.5%')).toBeVisible()
   expect(screen.queryByText('private-request')).not.toBeInTheDocument()
   expect(within(row).queryByRole('button')).not.toBeInTheDocument()
+  expect(within(row).queryByRole('link')).not.toBeInTheDocument()
+})
+
+it('a role-10 administrator without the personal capability views targets without changing identity or reusing the prior target rows', async () => {
+  useAuthStore.getState().auth.setUser({ id: 1, username: 'admin', role: 10 })
+  const actor = useAuthStore.getState().auth
+  let resolveNext!: (value: { data: object }) => void
+  const nextInvitees = new Promise<{ data: object }>((resolve) => {
+    resolveNext = resolve
+  })
+  const get = vi.spyOn(api, 'get').mockImplementation(async (url) => {
+    if (url === '/api/promotion-star/admin/profiles/7') {
+      return { data: { success: true, data: adminProfile } }
+    }
+    if (url === '/api/promotion-star/admin/profiles/8') {
+      return {
+        data: {
+          success: true,
+          data: {
+            ...adminProfile,
+            user_id: 8,
+            username: 'target-eight',
+            display_name: 'Target Eight',
+          },
+        },
+      }
+    }
+    if (url === '/api/promotion-star/admin/profiles/7/invitees') {
+      return {
+        data: {
+          success: true,
+          data: {
+            items: [
+              { user_id: 18, display_name: 'Target seven invitee', ...totals },
+            ],
+            total: 1,
+            p: 1,
+            page_size: 20,
+          },
+        },
+      }
+    }
+    if (url === '/api/promotion-star/admin/profiles/8/invitees') {
+      return nextInvitees
+    }
+    throw new Error(`Unexpected promotion read: ${url}`)
+  })
+  const router = await renderPromotionView(
+    '/promotion-star-admin/7?tab=invitees&start_date=2026-11-01&end_date=2026-11-22'
+  )
+  expect(await screen.findByText('Target seven invitee')).toBeVisible()
+  expect(screen.getByText(/Viewing Promotion Star Target Seven/)).toBeVisible()
+  expect(screen.getByText('Read only')).toBeVisible()
+  expect(screen.getByRole('tab', { name: 'Direct invitees' })).toHaveAttribute(
+    'aria-selected',
+    'true'
+  )
+  expect(get).toHaveBeenCalledWith(
+    '/api/promotion-star/admin/profiles/7/invitees',
+    expect.objectContaining({ params: { ...filters, p: 1, page_size: 20 } })
+  )
+
+  await act(async () => {
+    await router.navigate({
+      to: '/promotion-star-admin/$userId',
+      params: { userId: '8' },
+      search: { tab: 'invitees', ...filters },
+    })
+  })
+  await screen.findByText(/Viewing Promotion Star Target Eight/)
+  expect(screen.queryByText('Target seven invitee')).not.toBeInTheDocument()
+  await waitFor(() =>
+    expect(get).toHaveBeenCalledWith(
+      '/api/promotion-star/admin/profiles/8/invitees',
+      expect.objectContaining({ params: { ...filters, p: 1, page_size: 20 } })
+    )
+  )
+  await act(async () => {
+    resolveNext({
+      data: {
+        success: true,
+        data: {
+          items: [
+            { user_id: 19, display_name: 'Target eight invitee', ...totals },
+          ],
+          total: 1,
+          p: 1,
+          page_size: 20,
+        },
+      },
+    })
+  })
+  expect(await screen.findByText('Target eight invitee')).toBeVisible()
+  expect(screen.queryByText('Target seven invitee')).not.toBeInTheDocument()
+  expect(useAuthStore.getState().auth).toBe(actor)
+  expect(canViewPromotion(actor.user, 'self')).toBe(false)
+  expect(
+    get.mock.calls.every(([url]) =>
+      url.startsWith('/api/promotion-star/admin/')
+    )
+  ).toBe(true)
+})
+
+it('a failed profile can be retried into a suspended deleted-user view that remains read only', async () => {
+  useAuthStore.getState().auth.setUser({ id: 1, username: 'admin', role: 10 })
+  let profileReads = 0
+  const get = vi.spyOn(api, 'get').mockImplementation(async (url) => {
+    if (url === '/api/promotion-star/admin/profiles/7') {
+      profileReads += 1
+      if (profileReads === 1) {
+        return { data: { success: false, message: 'Profile unavailable' } }
+      }
+      return {
+        data: {
+          success: true,
+          data: { ...adminProfile, status: 'suspended', user_deleted: true },
+        },
+      }
+    }
+    if (url === '/api/promotion-star/admin/profiles/7/rules') {
+      return {
+        data: {
+          success: true,
+          data: { items: [], total: 0, p: 1, page_size: 20 },
+        },
+      }
+    }
+    throw new Error(`Unexpected promotion read: ${url}`)
+  })
+  const post = vi.spyOn(api, 'post')
+  const patch = vi.spyOn(api, 'patch')
+  await renderPromotionView('/promotion-star-admin/7?tab=rules')
+  expect(
+    await screen.findByText('Promotion Star view is unavailable')
+  ).toBeVisible()
+  expect(screen.queryByRole('tab')).not.toBeInTheDocument()
+  await userEvent.click(screen.getByRole('button', { name: 'Retry' }))
+  expect(
+    await screen.findByText(/Viewing Promotion Star Deleted user #7/)
+  ).toBeVisible()
+  expect(screen.getByText('Read only')).toBeVisible()
+  expect(screen.getByText('Suspended')).toBeVisible()
+  expect(
+    screen.getByText(
+      'Suspended: this user cannot currently access their Promotion Star pages.'
+    )
+  ).toBeVisible()
+  expect(await screen.findByText('No records')).toBeVisible()
+  expect(screen.getByRole('tab', { name: 'Rule history' })).toHaveAttribute(
+    'aria-selected',
+    'true'
+  )
+  expect(
+    screen.queryByRole('button', {
+      name: /Grant Promotion Star|Re-enable|Change commission rate|Append commission adjustment|Suspend$/,
+    })
+  ).not.toBeInTheDocument()
+  expect(
+    get.mock.calls.filter(
+      ([url]) => url === '/api/promotion-star/admin/profiles/7'
+    )
+  ).toHaveLength(2)
+  expect(post).not.toHaveBeenCalled()
+  expect(patch).not.toHaveBeenCalled()
+})
+
+it('admin ledger drilldowns query only processed events for the row day, invitee, rule and kind', async () => {
+  useAuthStore.getState().auth.setUser({ id: 1, username: 'admin', role: 10 })
+  const get = vi.spyOn(api, 'get').mockImplementation(async (url) => {
+    if (url === '/api/promotion-star/admin/profiles/7') {
+      return { data: { success: true, data: adminProfile } }
+    }
+    if (url === '/api/promotion-star/admin/profiles/7/ledger') {
+      return {
+        data: {
+          success: true,
+          data: {
+            items: [
+              {
+                id: 1,
+                day: '2026-11-22',
+                user_id: 7,
+                invitee_user_id: 18,
+                source: 'wallet_usage',
+                kind: 'refund',
+                rule_id: 3,
+                rate_bps: 1250,
+                basis_quota: '-500000',
+                commission_quota: '-62500',
+                public_reason: 'Refund reconciliation row',
+              },
+            ],
+            total: 1,
+            p: 1,
+            page_size: 20,
+          },
+        },
+      }
+    }
+    if (
+      url === '/api/promotion-star/admin/profiles/7/events' ||
+      url === '/api/promotion-star/admin/profiles/7/adjustments'
+    ) {
+      return {
+        data: {
+          success: true,
+          data: { items: [], total: 0, p: 1, page_size: 20 },
+        },
+      }
+    }
+    throw new Error(`Unexpected promotion read: ${url}`)
+  })
+  await renderPromotionView(
+    '/promotion-star-admin/7?tab=ledger&start_date=2026-11-01&end_date=2026-11-22'
+  )
+  const row = await screen.findByRole('row', {
+    name: /Refund reconciliation row/,
+  })
+  const link = within(row).getByRole('button', {
+    name: 'Reconciliation details',
+  })
+  const href = new URL(
+    link.getAttribute('href') ?? '',
+    'https://console.example'
+  )
+  expect(href.pathname).toBe('/promotion-star-admin/7')
+  expect(Object.fromEntries(href.searchParams)).toEqual({
+    tab: 'events',
+    start_date: '2026-11-22',
+    end_date: '2026-11-22',
+    invitee_user_id: '18',
+    rule_id: '3',
+    kind: 'refund',
+    source: 'wallet_usage',
+    state: 'processed',
+  })
+  await userEvent.click(link)
+  expect(
+    await screen.findByText('No consumption or refund events')
+  ).toBeVisible()
+  expect(get).toHaveBeenCalledWith(
+    '/api/promotion-star/admin/profiles/7/events',
+    expect.objectContaining({
+      params: {
+        start_date: '2026-11-22',
+        end_date: '2026-11-22',
+        invitee_user_id: 18,
+        rule_id: 3,
+        kind: 'refund',
+        source: 'wallet_usage',
+        state: 'processed',
+        p: 1,
+        page_size: 20,
+      },
+    })
+  )
+})
+
+it('resetting event filters survives a date change and searching unchanged filters fetches fresh results', async () => {
+  useAuthStore.getState().auth.setUser({ id: 1, username: 'admin', role: 10 })
+  const get = vi.spyOn(api, 'get').mockImplementation(async (url) => {
+    if (url === '/api/promotion-star/admin/profiles/7') {
+      return { data: { success: true, data: adminProfile } }
+    }
+    if (
+      url === '/api/promotion-star/admin/profiles/7/events' ||
+      url === '/api/promotion-star/admin/profiles/7/adjustments'
+    ) {
+      return {
+        data: {
+          success: true,
+          data: { items: [], total: 0, p: 1, page_size: 20 },
+        },
+      }
+    }
+    throw new Error(`Unexpected promotion read: ${url}`)
+  })
+  const router = await renderPromotionView(
+    '/promotion-star-admin/7?tab=events&start_date=2020-01-01&end_date=2020-01-22&invitee_user_id=18&rule_id=3&kind=refund&source=wallet_usage&state=processed&record=request%3Aold-record'
+  )
+  await screen.findByText('No consumption or refund events')
+  expect(screen.getByLabelText('Invitee user ID')).toHaveValue('18')
+  expect(screen.getByLabelText('Record ID')).toHaveValue('request:old-record')
+  await userEvent.click(screen.getByRole('button', { name: 'Reset' }))
+  await waitFor(() =>
+    expect(router.state.location.search).toEqual({
+      tab: 'events',
+      start_date: '2020-01-01',
+      end_date: '2020-01-22',
+    })
+  )
+  expect(screen.getByLabelText('Invitee user ID')).toHaveValue('')
+  expect(screen.getByLabelText('Record ID')).toHaveValue('')
+  await userEvent.click(screen.getByRole('button', { name: '2020-01-22' }))
+  await userEvent.selectOptions(
+    await screen.findByRole('combobox', { name: 'Choose the Year' }),
+    '2020'
+  )
+  await userEvent.selectOptions(
+    screen.getByRole('combobox', { name: 'Choose the Month' }),
+    '0'
+  )
+  await userEvent.click(
+    await screen.findByRole('button', { name: /January 21st, 2020/ })
+  )
+  await userEvent.keyboard('{Escape}')
+  await waitFor(() =>
+    expect(router.state.location.search).toEqual({
+      tab: 'events',
+      start_date: '2020-01-01',
+      end_date: '2020-01-21',
+    })
+  )
+  expect(screen.getByLabelText('Invitee user ID')).toHaveValue('')
+  expect(screen.getByLabelText('Record ID')).toHaveValue('')
+  const expectedParams = {
+    start_date: '2020-01-01',
+    end_date: '2020-01-21',
+    p: 1,
+    page_size: 20,
+  }
+  await waitFor(() =>
+    expect(get).toHaveBeenCalledWith(
+      '/api/promotion-star/admin/profiles/7/events',
+      expect.objectContaining({ params: expectedParams })
+    )
+  )
+  const previousReads = get.mock.calls.filter(([url]) =>
+    url.endsWith('/events')
+  ).length
+  await waitFor(() =>
+    expect(screen.getByRole('button', { name: 'Search' })).toBeEnabled()
+  )
+  await userEvent.click(screen.getByRole('button', { name: 'Search' }))
+  await waitFor(() =>
+    expect(
+      get.mock.calls.filter(([url]) => url.endsWith('/events'))
+    ).toHaveLength(previousReads + 1)
+  )
+  expect(get).toHaveBeenLastCalledWith(
+    '/api/promotion-star/admin/profiles/7/events',
+    expect.objectContaining({ params: expectedParams })
+  )
 })
 
 it('admin summaries use the dated overview endpoint rather than the undated profile endpoint', async () => {

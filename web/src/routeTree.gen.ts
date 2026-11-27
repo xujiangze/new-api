@@ -45,6 +45,7 @@ import { Route as AuthenticatedModelsSectionRouteImport } from './routes/_authen
 import { Route as AuthenticatedPlaygroundIndexRouteImport } from './routes/_authenticated/playground/index'
 import { Route as AuthenticatedProfileIndexRouteImport } from './routes/_authenticated/profile/index'
 import { Route as AuthenticatedPromotionStarAdminIndexRouteImport } from './routes/_authenticated/promotion-star-admin/index'
+import { Route as AuthenticatedPromotionStarAdminUserIdRouteImport } from './routes/_authenticated/promotion-star-admin/$userId'
 import { Route as AuthenticatedPromotionStarInviteesRouteImport } from './routes/_authenticated/promotion-star/invitees'
 import { Route as AuthenticatedPromotionStarLedgerRouteImport } from './routes/_authenticated/promotion-star/ledger'
 import { Route as AuthenticatedPromotionStarOverviewRouteImport } from './routes/_authenticated/promotion-star/overview'
@@ -265,6 +266,12 @@ const AuthenticatedPromotionStarAdminIndexRoute =
   AuthenticatedPromotionStarAdminIndexRouteImport.update({
     id: '/promotion-star-admin/',
     path: '/promotion-star-admin/',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedPromotionStarAdminUserIdRoute =
+  AuthenticatedPromotionStarAdminUserIdRouteImport.update({
+    id: '/promotion-star-admin/$userId',
+    path: '/promotion-star-admin/$userId',
     getParentRoute: () => AuthenticatedRouteRoute,
   } as any)
 const AuthenticatedPromotionStarInviteesRoute =
@@ -492,6 +499,7 @@ export interface FileRoutesByFullPath {
   '/dashboard/$section': typeof AuthenticatedDashboardSectionRoute
   '/errors/$error': typeof AuthenticatedErrorsErrorRoute
   '/models/$section': typeof AuthenticatedModelsSectionRoute
+  '/promotion-star-admin/$userId': typeof AuthenticatedPromotionStarAdminUserIdRoute
   '/promotion-star/invitees': typeof AuthenticatedPromotionStarInviteesRoute
   '/promotion-star/ledger': typeof AuthenticatedPromotionStarLedgerRoute
   '/promotion-star/overview': typeof AuthenticatedPromotionStarOverviewRoute
@@ -560,6 +568,7 @@ export interface FileRoutesByTo {
   '/dashboard/$section': typeof AuthenticatedDashboardSectionRoute
   '/errors/$error': typeof AuthenticatedErrorsErrorRoute
   '/models/$section': typeof AuthenticatedModelsSectionRoute
+  '/promotion-star-admin/$userId': typeof AuthenticatedPromotionStarAdminUserIdRoute
   '/promotion-star/invitees': typeof AuthenticatedPromotionStarInviteesRoute
   '/promotion-star/ledger': typeof AuthenticatedPromotionStarLedgerRoute
   '/promotion-star/overview': typeof AuthenticatedPromotionStarOverviewRoute
@@ -632,6 +641,7 @@ export interface FileRoutesById {
   '/_authenticated/dashboard/$section': typeof AuthenticatedDashboardSectionRoute
   '/_authenticated/errors/$error': typeof AuthenticatedErrorsErrorRoute
   '/_authenticated/models/$section': typeof AuthenticatedModelsSectionRoute
+  '/_authenticated/promotion-star-admin/$userId': typeof AuthenticatedPromotionStarAdminUserIdRoute
   '/_authenticated/promotion-star/invitees': typeof AuthenticatedPromotionStarInviteesRoute
   '/_authenticated/promotion-star/ledger': typeof AuthenticatedPromotionStarLedgerRoute
   '/_authenticated/promotion-star/overview': typeof AuthenticatedPromotionStarOverviewRoute
@@ -703,6 +713,7 @@ export interface FileRouteTypes {
     | '/dashboard/$section'
     | '/errors/$error'
     | '/models/$section'
+    | '/promotion-star-admin/$userId'
     | '/promotion-star/invitees'
     | '/promotion-star/ledger'
     | '/promotion-star/overview'
@@ -771,6 +782,7 @@ export interface FileRouteTypes {
     | '/dashboard/$section'
     | '/errors/$error'
     | '/models/$section'
+    | '/promotion-star-admin/$userId'
     | '/promotion-star/invitees'
     | '/promotion-star/ledger'
     | '/promotion-star/overview'
@@ -842,6 +854,7 @@ export interface FileRouteTypes {
     | '/_authenticated/dashboard/$section'
     | '/_authenticated/errors/$error'
     | '/_authenticated/models/$section'
+    | '/_authenticated/promotion-star-admin/$userId'
     | '/_authenticated/promotion-star/invitees'
     | '/_authenticated/promotion-star/ledger'
     | '/_authenticated/promotion-star/overview'
@@ -1155,6 +1168,13 @@ declare module '@tanstack/react-router' {
       path: '/promotion-star-admin'
       fullPath: '/promotion-star-admin/'
       preLoaderRoute: typeof AuthenticatedPromotionStarAdminIndexRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/promotion-star-admin/$userId': {
+      id: '/_authenticated/promotion-star-admin/$userId'
+      path: '/promotion-star-admin/$userId'
+      fullPath: '/promotion-star-admin/$userId'
+      preLoaderRoute: typeof AuthenticatedPromotionStarAdminUserIdRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
     '/_authenticated/promotion-star/invitees': {
@@ -1487,6 +1507,7 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedDashboardSectionRoute: typeof AuthenticatedDashboardSectionRoute
   AuthenticatedErrorsErrorRoute: typeof AuthenticatedErrorsErrorRoute
   AuthenticatedModelsSectionRoute: typeof AuthenticatedModelsSectionRoute
+  AuthenticatedPromotionStarAdminUserIdRoute: typeof AuthenticatedPromotionStarAdminUserIdRoute
   AuthenticatedPromotionStarInviteesRoute: typeof AuthenticatedPromotionStarInviteesRoute
   AuthenticatedPromotionStarLedgerRoute: typeof AuthenticatedPromotionStarLedgerRoute
   AuthenticatedPromotionStarOverviewRoute: typeof AuthenticatedPromotionStarOverviewRoute
@@ -1519,6 +1540,8 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedDashboardSectionRoute: AuthenticatedDashboardSectionRoute,
   AuthenticatedErrorsErrorRoute: AuthenticatedErrorsErrorRoute,
   AuthenticatedModelsSectionRoute: AuthenticatedModelsSectionRoute,
+  AuthenticatedPromotionStarAdminUserIdRoute:
+    AuthenticatedPromotionStarAdminUserIdRoute,
   AuthenticatedPromotionStarInviteesRoute:
     AuthenticatedPromotionStarInviteesRoute,
   AuthenticatedPromotionStarLedgerRoute: AuthenticatedPromotionStarLedgerRoute,

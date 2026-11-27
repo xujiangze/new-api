@@ -12,6 +12,25 @@ import (
 
 var ErrPromotionStarForbidden = errors.New("promotion star action is not permitted")
 
+// validatePromotionStarAdminSessionWithTx keeps browser-session ownership and
+// current administrator authority live across preview, polling and every item.
+func validatePromotionStarAdminSessionWithTx(tx *gorm.DB, identity AuthSessionIdentity) error {
+	if _, pat := ParseAccessTokenSessionID(identity.SessionID); pat {
+		return ErrPromotionStarForbidden
+	}
+	if err := ValidateAuthSessionWithTx(tx, identity); err != nil {
+		return err
+	}
+	var actor User
+	if err := tx.Select("id", "role", "status").First(&actor, identity.UserID).Error; err != nil {
+		return err
+	}
+	if actor.Role < common.RoleAdminUser || actor.Status != common.UserStatusEnabled {
+		return ErrPromotionStarForbidden
+	}
+	return nil
+}
+
 // validatePromotionStarAdminAuthorizationWithTx rechecks the administrator and
 // the consumed, session-bound proof under the same locks as the requested change.
 // A bearer PAT cannot become a browser session by supplying a proof.
@@ -19,18 +38,8 @@ func validatePromotionStarAdminAuthorizationWithTx(tx *gorm.DB, authorization *A
 	if authorization == nil || authorization.ProofID <= 0 || authorization.Scope != scope || authorization.ContextHash == "" {
 		return ErrAuthFlowInvalid
 	}
-	if _, pat := ParseAccessTokenSessionID(authorization.SessionID); pat {
-		return ErrPromotionStarForbidden
-	}
-	if err := ValidateAuthSessionWithTx(tx, authorization.AuthSessionIdentity); err != nil {
+	if err := validatePromotionStarAdminSessionWithTx(tx, authorization.AuthSessionIdentity); err != nil {
 		return err
-	}
-	var actor User
-	if err := tx.Select("id", "role", "status").First(&actor, authorization.UserID).Error; err != nil {
-		return err
-	}
-	if actor.Role < common.RoleAdminUser || actor.Status != common.UserStatusEnabled {
-		return ErrPromotionStarForbidden
 	}
 	var proof AuthFlow
 	if err := lockForUpdate(tx).First(&proof, authorization.ProofID).Error; err != nil {
@@ -131,6 +140,7 @@ type PromotionStarReviewInput struct {
 	EventKey            string
 	State               string
 	Reason              string
+	ExpectedState       string
 	ExpectedUpdatedAtMS int64
 	ExpectedQuota       string
 	ExpectedSettledAtMS int64
@@ -146,22 +156,36 @@ func ResolvePromotionStarReviewForAdmin(authorization *AuthFlowAuthorization, in
 		if err := validatePromotionStarAdminAuthorizationWithTx(tx, authorization, "admin.promotion_star.review"); err != nil {
 			return err
 		}
-		var event PromotionStarEvent
-		if err := lockForUpdate(tx).First(&event, input.EventID).Error; err != nil {
-			return err
-		}
-		if event.EventKey != input.EventKey || event.State != PromotionStarEventReview && event.State != PromotionStarEventProvisional ||
-			event.UpdatedAtMS != input.ExpectedUpdatedAtMS || event.Quota != input.ExpectedQuota || event.SettledAtMS != input.ExpectedSettledAtMS {
-			return ErrPromotionStarConflict
-		}
-		if input.State == PromotionStarEventPending && (!PromotionStarReviewCanConfirm(event.State, event.SettledAtMS, event.ReviewReason) ||
-			strings.Contains(event.InternalEvidence, PromotionStarReviewRealtime)) {
-			return ErrPromotionStarInvalid
-		}
-		evidence := event.InternalEvidence + fmt.Sprintf("\nAdministrator %d resolved review as %s: %s", authorization.UserID, input.State, input.Reason)
-		_, err := FinalizePromotionStarEvent(tx, event.EventKey, PromotionStarFinalizeInput{
-			Quota: event.Quota, SettledAtMS: event.SettledAtMS, State: input.State, InternalEvidence: evidence,
-		})
+		_, err := applyPromotionStarReviewWithTx(tx, authorization.UserID, input)
 		return err
 	})
+}
+
+// applyPromotionStarReviewWithTx is the shared state transition, not a proof
+// consumer. A single review consumes its own proof; a batch authorizes once and
+// checkpoints this transition with its item under a separate transaction.
+func applyPromotionStarReviewWithTx(tx *gorm.DB, operatorID int, input PromotionStarReviewInput) (*PromotionStarEvent, error) {
+	if input.State != PromotionStarEventPending && input.State != PromotionStarEventIgnored {
+		return nil, ErrPromotionStarInvalid
+	}
+	var event PromotionStarEvent
+	if err := lockForUpdate(tx).First(&event, input.EventID).Error; err != nil {
+		return nil, err
+	}
+	if event.EventKey != input.EventKey || event.State != PromotionStarEventReview && event.State != PromotionStarEventProvisional ||
+		input.ExpectedState != "" && event.State != input.ExpectedState ||
+		event.UpdatedAtMS != input.ExpectedUpdatedAtMS || event.Quota != input.ExpectedQuota || event.SettledAtMS != input.ExpectedSettledAtMS {
+		return nil, ErrPromotionStarConflict
+	}
+	if input.State == PromotionStarEventPending && (!PromotionStarReviewCanConfirm(event.State, event.SettledAtMS, event.ReviewReason) ||
+		strings.Contains(event.InternalEvidence, PromotionStarReviewRealtime)) {
+		return nil, ErrPromotionStarInvalid
+	}
+	evidence := event.InternalEvidence + fmt.Sprintf(promotionStarResolutionFormat, operatorID, input.State, input.Reason)
+	if err := promotionStarFinalize(tx, &event, PromotionStarFinalizeInput{
+		Quota: event.Quota, SettledAtMS: event.SettledAtMS, State: input.State, InternalEvidence: evidence,
+	}); err != nil {
+		return nil, err
+	}
+	return &event, nil
 }

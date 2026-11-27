@@ -103,21 +103,34 @@ func SettleBilling(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, actualQuo
 
 	// 回退：无 BillingSession 时使用旧路径
 	tracked := model.PromotionStarReady() && !relayInfo.IsChannelTest && relayInfo.BillingSource != BillingSourceSubscription
+	var trace *model.PromotionStarFundingTrace
 	if tracked {
-		if err := beginPromotionWalletConsumption(relayInfo.UserId, promotionRelayEventKey(relayInfo)); err != nil {
+		key := promotionRelayEventKey(relayInfo)
+		if err := beginPromotionWalletConsumption(relayInfo.UserId, key); err != nil {
 			common.SysError(common.LogText("promotion wallet consumption capture failed: %s", err.Error()))
+		}
+		phase := model.PromotionStarFundingCharge
+		if relayInfo.TaskRelayInfo != nil && relayInfo.PublicTaskID != "" {
+			phase = model.PromotionStarFundingReservation
+		}
+		trace = model.NewPromotionStarFundingTrace(key, relayInfo.UserId, phase)
+		if relayInfo.FinalPreConsumedQuota != 0 {
+			// This legacy path did not witness the earlier wallet debit. A receipt
+			// for only the difference cannot establish the complete charge.
+			trace.Invalidate("Legacy pre-consumption has no funding trace")
 		}
 	}
 	quotaDelta := actualQuota - relayInfo.FinalPreConsumedQuota
 	if quotaDelta != 0 {
-		result, err := postConsumeQuotaWithResult(relayInfo, quotaDelta, relayInfo.FinalPreConsumedQuota, true)
+		result, err := postConsumeQuotaWithResult(relayInfo, quotaDelta, relayInfo.FinalPreConsumedQuota, true, trace)
 		if tracked {
-			recordPromotionRelaySettlement(relayInfo, actualQuota, result.FundingApplied)
+			fundingApplied := result.FundingApplied && (trace == nil || relayInfo.FinalPreConsumedQuota == 0)
+			recordPromotionRelaySettlement(relayInfo, actualQuota, fundingApplied, trace)
 		}
 		return err
 	}
 	if tracked {
-		recordPromotionRelaySettlement(relayInfo, actualQuota, true)
+		recordPromotionRelaySettlement(relayInfo, actualQuota, trace == nil || relayInfo.FinalPreConsumedQuota == 0, trace)
 	}
 	return nil
 }

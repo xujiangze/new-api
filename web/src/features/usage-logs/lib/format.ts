@@ -569,6 +569,13 @@ const AUDIT_TEMPLATES: Record<string, string> = {
   // Logs
   'log.clear': 'Cleared historical logs',
   'log.cleanup_start': 'Log cleanup task started.',
+  // Promotion Star
+  'promotion_star.review_batch.preview':
+    'Previewed Promotion Star review batch #{{batch_id}} ({{total}} records)',
+  'promotion_star.review_batch.execute':
+    'Promotion Star review batch #{{batch_id}}: {{success_count}} succeeded, {{skip_count}} skipped, {{fail_count}} failed, {{remaining_count}} remaining',
+  'promotion_star.auto_review.update':
+    'Updated automatic review policy for user #{{target_user_id}} to version {{version}}',
   // Generic middleware fallback
   generic: '{{method}} {{route}}',
 }

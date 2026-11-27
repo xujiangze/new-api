@@ -31,6 +31,10 @@ import zh from '@/i18n/locales/zh.json'
 
 import { PromotionAmount } from '../components/promotion-amount'
 import { promotionFormSchema, promotionRateBps } from '../lib/admin-form'
+import {
+  promotionAdminViewSearch,
+  promotionManagementSearch,
+} from '../lib/admin-view'
 
 const resources = { en, fr, ja, ru, vi, zhCN: zh, zhTW }
 
@@ -65,6 +69,129 @@ it('adjustment validation requires nonzero exact decimals, a public reason, evid
     expect(
       promotionFormSchema('adjust').safeParse({ ...values, ...patch }).success
     ).toBe(false)
+  }
+})
+
+it('admin search keeps valid reconciliation links and drops invalid dates, record IDs and user IDs', () => {
+  expect(promotionManagementSearch.parse({})).toEqual({})
+  expect(promotionAdminViewSearch.parse({})).toEqual({})
+  expect(
+    promotionManagementSearch.parse({
+      tab: 'review',
+      review_batch: '41',
+      review_user: '18',
+      review_invitee: '21',
+      review_start_date: '2024-02-29',
+      review_end_date: '2024-03-01',
+      review_kind: 'refund',
+      review_source: 'wallet_usage',
+      review_state: 'review',
+      review_reason: 'original_in_review',
+    })
+  ).toEqual({
+    tab: 'review',
+    review_batch: 41,
+    review_user: 18,
+    review_invitee: 21,
+    review_start_date: '2024-02-29',
+    review_end_date: '2024-03-01',
+    review_kind: 'refund',
+    review_source: 'wallet_usage',
+    review_state: 'review',
+    review_reason: 'original_in_review',
+  })
+  expect(
+    promotionAdminViewSearch.parse({
+      tab: 'events',
+      start_date: '2024-02-29',
+      end_date: '2024-03-01',
+      record: ' request:req-original ',
+      invitee_user_id: '21',
+      rule_id: '3',
+      kind: 'refund',
+      source: 'wallet_usage',
+      state: 'processed',
+    })
+  ).toEqual({
+    tab: 'events',
+    start_date: '2024-02-29',
+    end_date: '2024-03-01',
+    record: 'request:req-original',
+    invitee_user_id: 21,
+    rule_id: 3,
+    kind: 'refund',
+    source: 'wallet_usage',
+    state: 'processed',
+  })
+
+  for (const values of [
+    {
+      start_date: '2026-02-30',
+      end_date: '2026-13-01',
+      record: 'request:contains space',
+      invitee_user_id: '0',
+      review_user: '-1',
+    },
+    {
+      start_date: '1970-01-01',
+      end_date: '2026-11-31',
+      record: 'task:\u0000bad',
+      invitee_user_id: '1.5',
+      review_user: 'NaN',
+    },
+    {
+      start_date: '2026-2-01',
+      end_date: 'not-a-date',
+      record: 'x'.repeat(129),
+      invitee_user_id: '9007199254740992',
+      review_user: '9007199254740992',
+    },
+  ]) {
+    expect(
+      promotionManagementSearch.parse({
+        tab: 'unknown',
+        review_batch: values.invitee_user_id,
+        review_user: values.review_user,
+        review_invitee: values.invitee_user_id,
+        review_start_date: values.start_date,
+        review_end_date: values.end_date,
+        review_kind: 'adjustment',
+        review_source: 'unknown',
+        review_state: 'processed',
+        review_reason: 'not-a-reason',
+      })
+    ).toEqual({
+      tab: undefined,
+      review_batch: undefined,
+      review_user: undefined,
+      review_invitee: undefined,
+      review_start_date: undefined,
+      review_end_date: undefined,
+      review_kind: undefined,
+      review_source: undefined,
+      review_state: undefined,
+      review_reason: undefined,
+    })
+    expect(
+      promotionAdminViewSearch.parse({
+        ...values,
+        rule_id: values.invitee_user_id,
+        tab: 'unknown',
+        kind: 'adjustment',
+        source: 'unknown',
+        state: 'complete',
+      })
+    ).toEqual({
+      tab: undefined,
+      start_date: undefined,
+      end_date: undefined,
+      record: undefined,
+      invitee_user_id: undefined,
+      rule_id: undefined,
+      kind: undefined,
+      source: undefined,
+      state: undefined,
+    })
   }
 })
 

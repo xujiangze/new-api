@@ -22,6 +22,9 @@ func StartPromotionStarWorker() {
 			ticker := time.NewTicker(time.Minute)
 			defer ticker.Stop()
 			for {
+				if err := model.ProcessPromotionStarAutoReviews(5000); err != nil {
+					logger.LogError(context.Background(), common.LogText("promotion automatic reconciliation failed: %s", err.Error()))
+				}
 				if err := model.ProcessPromotionStarEvents(5000); err != nil {
 					logger.LogError(context.Background(), common.LogText("promotion accounting processing failed: %s", err.Error()))
 				}

@@ -1337,16 +1337,23 @@ func GetUserSetting(id int, fromDB bool) (settingMap dto.UserSetting, err error)
 	return userBase.GetSetting(), nil
 }
 
-func IncreaseUserQuota(id int, quota int, db bool) (err error) {
+func IncreaseUserQuota(id int, quota int, db bool, traces ...*PromotionStarFundingTrace) (err error) {
 	if quota < 0 {
+		for _, trace := range traces {
+			_ = trace.Invalidate("Wallet increase was rejected")
+		}
 		return errors.New("quota cannot be negative")
 	}
 	if err := common.ValidateWalletQuota(quota); err != nil {
+		for _, trace := range traces {
+			_ = trace.Invalidate("Wallet increase exceeded its supported limit")
+		}
 		return err
 	}
+	operation := promotionStarBeginWalletOperation(id, quota, traces)
 	if !db && common.BatchUpdateEnabled {
-		addNewRecord(BatchUpdateTypeUserQuota, id, quota)
-	} else if err := increaseUserQuota(id, quota); err != nil {
+		addNewRecord(BatchUpdateTypeUserQuota, id, quota, operation)
+	} else if err := increaseUserQuota(id, quota, operation); err != nil {
 		return err
 	}
 	if common.RedisEnabled {
@@ -1359,30 +1366,49 @@ func IncreaseUserQuota(id int, quota int, db bool) (err error) {
 	return nil
 }
 
-func increaseUserQuota(id int, quota int) (err error) {
-	result := DB.Model(&User{}).
-		Where("id = ? AND quota <= ?", id, common.MaxWalletQuota-quota).
-		Update("quota", gorm.Expr("quota + ?", quota))
-	if result.Error != nil {
-		return result.Error
-	}
-	if result.RowsAffected == 1 {
-		return nil
-	}
-	var count int64
-	if err := DB.Model(&User{}).Where("id = ?", id).Count(&count).Error; err != nil {
-		return err
-	}
-	if count == 0 {
-		return gorm.ErrRecordNotFound
-	}
-	return ErrWalletQuotaLimitExceeded
+func increaseUserQuota(id int, quota int, operations ...*promotionStarWalletOperation) (err error) {
+	_, err = promotionStarWalletTransaction(operations, func(tx *gorm.DB) (bool, error) {
+		result := tx.Model(&User{}).
+			Where("id = ? AND quota <= ?", id, common.MaxWalletQuota-quota).
+			Update("quota", gorm.Expr("quota + ?", quota))
+		if result.Error != nil {
+			return false, result.Error
+		}
+		if result.RowsAffected == 1 {
+			return true, nil
+		}
+		if len(operations) == 0 || len(operations) == 1 && operations[0] == nil {
+			var count int64
+			if err := tx.Model(&User{}).Where("id = ?", id).Count(&count).Error; err != nil {
+				return false, err
+			}
+			if count == 0 {
+				return false, gorm.ErrRecordNotFound
+			}
+			return false, ErrWalletQuotaLimitExceeded
+		}
+		var user User
+		if err := tx.Select("id", "quota").First(&user, id).Error; err != nil {
+			return false, err
+		}
+		// MySQL may report no changed rows for a zero delta. It still proves
+		// the user exists, and a zero-net batch may carry real receipts.
+		if quota == 0 && user.Quota <= common.MaxWalletQuota {
+			return true, nil
+		}
+		return false, ErrWalletQuotaLimitExceeded
+	})
+	return err
 }
 
-func DecreaseUserQuota(id int, quota int, db bool) (err error) {
+func DecreaseUserQuota(id int, quota int, db bool, traces ...*PromotionStarFundingTrace) (err error) {
 	if quota < 0 {
+		for _, trace := range traces {
+			_ = trace.Invalidate("Wallet decrease was rejected")
+		}
 		return errors.New("quota cannot be negative")
 	}
+	operation := promotionStarBeginWalletOperation(id, -quota, traces)
 	if common.RedisEnabled {
 		gopool.Go(func() {
 			if err := cacheDecrUserQuota(id, int64(quota)); err != nil {
@@ -1391,17 +1417,32 @@ func DecreaseUserQuota(id int, quota int, db bool) (err error) {
 		})
 	}
 	if !db && common.BatchUpdateEnabled {
-		addNewRecord(BatchUpdateTypeUserQuota, id, -quota)
+		addNewRecord(BatchUpdateTypeUserQuota, id, -quota, operation)
 		return nil
 	}
-	return decreaseUserQuota(id, quota)
+	return decreaseUserQuota(id, quota, operation)
 }
 
-func decreaseUserQuota(id int, quota int) (err error) {
-	err = DB.Model(&User{}).Where("id = ?", id).Update("quota", gorm.Expr("quota - ?", quota)).Error
-	if err != nil {
-		return err
-	}
+func decreaseUserQuota(id int, quota int, operations ...*promotionStarWalletOperation) (err error) {
+	_, err = promotionStarWalletTransaction(operations, func(tx *gorm.DB) (bool, error) {
+		result := tx.Model(&User{}).Where("id = ?", id).Update("quota", gorm.Expr("quota - ?", quota))
+		if result.Error != nil {
+			return false, result.Error
+		}
+		if result.RowsAffected == 1 {
+			return true, nil
+		}
+		if len(operations) == 0 || len(operations) == 1 && operations[0] == nil {
+			return false, nil
+		}
+		var count int64
+		if err := tx.Model(&User{}).Where("id = ?", id).Count(&count).Error; err != nil {
+			return false, err
+		}
+		// Legacy decreases of a missing user returned nil. Preserve that host
+		// contract, but do not certify a wallet mutation without an owner.
+		return count == 1 && quota == 0, nil
+	})
 	return err
 }
 
@@ -1465,18 +1506,38 @@ func updateUserUsedQuotaAndRequestCount(id int, quota int, count int) {
 	//}
 }
 
-func updateUserQuotaUsedQuotaAndRequestCount(id int, quota int, usedQuota int, requestCount int) {
-	if quota == 0 && usedQuota == 0 && requestCount == 0 {
+func updateUserQuotaUsedQuotaAndRequestCount(id int, quota int, usedQuota int, requestCount int, operations ...*promotionStarWalletOperation) {
+	if quota == 0 && usedQuota == 0 && requestCount == 0 && len(operations) == 0 {
 		return
 	}
 
-	err := DB.Model(&User{}).Where("id = ?", id).Updates(
-		map[string]any{
-			"quota":         gorm.Expr("quota + ?", quota),
-			"used_quota":    gorm.Expr("used_quota + ?", usedQuota),
-			"request_count": gorm.Expr("request_count + ?", requestCount),
-		},
-	).Error
+	_, err := promotionStarWalletTransaction(operations, func(tx *gorm.DB) (bool, error) {
+		if quota == 0 && usedQuota == 0 && requestCount == 0 {
+			var user User
+			// Opposing real operations may aggregate to zero. Hold the wallet row
+			// while certifying their receipts; never certify a deleted user.
+			err := lockForUpdate(tx).Select("id").First(&user, id).Error
+			return err == nil, err
+		}
+		result := tx.Model(&User{}).Where("id = ?", id).Updates(
+			map[string]any{
+				"quota":         gorm.Expr("quota + ?", quota),
+				"used_quota":    gorm.Expr("used_quota + ?", usedQuota),
+				"request_count": gorm.Expr("request_count + ?", requestCount),
+			},
+		)
+		if result.Error != nil || result.RowsAffected == 1 {
+			return result.RowsAffected == 1, result.Error
+		}
+		if len(operations) == 0 || len(operations) == 1 && operations[0] == nil {
+			return false, nil
+		}
+		var count int64
+		if err := tx.Model(&User{}).Where("id = ?", id).Count(&count).Error; err != nil {
+			return false, err
+		}
+		return count == 1, nil
+	})
 	if err != nil {
 		common.SysLog(common.LogText("failed to batch update user quota, used quota and request count: %s", err.Error()))
 	}

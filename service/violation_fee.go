@@ -123,15 +123,23 @@ func ChargeViolationFeeIfNeeded(ctx *gin.Context, relayInfo *relaycommon.RelayIn
 	}
 
 	promotionKey := ""
+	var trace *model.PromotionStarFundingTrace
 	if model.PromotionStarReady() && !relayInfo.IsChannelTest && relayInfo.BillingSource != BillingSourceSubscription {
 		promotionKey = promotionRelayEventKey(relayInfo) + ":fee"
 		if err := beginPromotionWalletConsumption(relayInfo.UserId, promotionKey); err != nil {
 			logger.LogError(ctx, common.LogText("promotion fee capture failed: %s", err.Error()))
 		}
+		// A violation fee is an independent wallet cycle even though it shares
+		// RelayInfo with the request being refunded.
+		trace = model.NewPromotionStarFundingTrace(promotionKey, relayInfo.UserId, model.PromotionStarFundingCharge)
 	}
-	result, err := postConsumeQuotaWithResult(relayInfo, feeQuota, 0, true)
+	result, err := postConsumeQuotaWithResult(relayInfo, feeQuota, 0, true, trace)
+	fundingApplied := result.FundingApplied
+	if err := trace.Seal(feeQuota, fundingApplied); err != nil {
+		fundingApplied = false
+	}
 	if promotionKey != "" {
-		finishPromotionWalletConsumption(promotionKey, feeQuota, result.FundingApplied)
+		finishPromotionWalletConsumption(promotionKey, feeQuota, fundingApplied)
 	}
 	if err != nil {
 		logger.LogError(ctx, common.LogText("failed to charge violation fee: %s", err.Error()))

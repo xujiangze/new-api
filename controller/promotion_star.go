@@ -6,6 +6,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"time"
 
@@ -78,8 +79,9 @@ func promotionStarTarget(c *gin.Context) (int, *model.PromotionStarProfile, bool
 }
 
 // The view accepts calendar dates only. Ownership, inviter identity, raw event
-// IDs and request-log selectors cannot be supplied through query parameters.
-func promotionStarQuery(c *gin.Context, dated bool) (model.PromotionStarQuery, *promotionStarPage, bool) {
+// IDs and request-log selectors cannot be supplied through query parameters,
+// except the administrator filters a handler names in extra.
+func promotionStarQuery(c *gin.Context, dated bool, extra ...string) (model.PromotionStarQuery, *promotionStarPage, bool) {
 	query := model.PromotionStarQuery{Limit: 20}
 	page := &promotionStarPage{Page: 1, PageSize: 20}
 	var err error
@@ -89,7 +91,7 @@ func promotionStarQuery(c *gin.Context, dated bool) (model.PromotionStarQuery, *
 		return query, nil, false
 	}
 	for key, values := range params {
-		if len(values) != 1 || values[0] == "" || key != "p" && key != "page_size" && !(dated && (key == "start_date" || key == "end_date")) {
+		if len(values) != 1 || values[0] == "" || key != "p" && key != "page_size" && !(dated && (key == "start_date" || key == "end_date")) && !slices.Contains(extra, key) {
 			promotionStarError(c, model.ErrPromotionStarInvalid)
 			return query, nil, false
 		}
@@ -266,11 +268,11 @@ func ListPromotionStarReviewEvents(c *gin.Context) {
 	if _, ok := promotionStarActor(c, true); !ok {
 		return
 	}
-	query, page, ok := promotionStarQuery(c, false)
+	query, page, ok := promotionStarReviewQuery(c)
 	if !ok {
 		return
 	}
-	items, total, err := model.ListPromotionStarEvents(model.PromotionStarEventQuery{UnresolvedOnly: true, Offset: query.Offset, Limit: query.Limit})
+	items, total, err := model.ListPromotionStarEvents(query)
 	if err != nil {
 		promotionStarError(c, err)
 		return
@@ -337,7 +339,12 @@ func ListPromotionStarProfiles(c *gin.Context) {
 		promotionStarError(c, err)
 		return
 	}
-	page.Items, page.Total = items, total
+	views, err := promotionStarProfileViews(items)
+	if err != nil {
+		promotionStarError(c, err)
+		return
+	}
+	page.Items, page.Total = views, total
 	common.ApiSuccess(c, page)
 }
 
@@ -349,7 +356,12 @@ func GetPromotionStarProfile(c *gin.Context) {
 	if _, _, ok := promotionStarQuery(c, false); !ok {
 		return
 	}
-	common.ApiSuccess(c, profile)
+	views, err := promotionStarProfileViews([]model.PromotionStarProfile{*profile})
+	if err != nil {
+		promotionStarError(c, err)
+		return
+	}
+	common.ApiSuccess(c, views[0])
 }
 
 func ListPromotionStarRules(c *gin.Context) {

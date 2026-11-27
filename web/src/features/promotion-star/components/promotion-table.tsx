@@ -18,12 +18,23 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import type {
   ColumnDef,
+  ColumnFiltersState,
   OnChangeFn,
   PaginationState,
+  RowSelectionState,
+  Table,
+  TableOptions,
 } from '@tanstack/react-table'
+import type { ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import { DataTablePage, useDataTable } from '@/components/data-table'
+import {
+  DataTablePage,
+  DataTableToolbar,
+  type DataTablePageProps,
+  useDataTable,
+} from '@/components/data-table'
+import { ErrorState } from '@/components/error-state'
 
 import type { PromotionPage } from '../types'
 
@@ -34,6 +45,20 @@ export function PromotionTable<T>(props: {
   onPaginationChange: OnChangeFn<PaginationState>
   loading: boolean
   fetching: boolean
+  toolbarProps?: DataTablePageProps<T>['toolbarProps']
+  error?: boolean
+  onRetry?: () => void
+  emptyTitle?: string
+  emptyDescription?: string
+  columnFilters?: ColumnFiltersState
+  onColumnFiltersChange?: OnChangeFn<ColumnFiltersState>
+  enableRowSelection?: TableOptions<T>['enableRowSelection']
+  rowSelection?: RowSelectionState
+  onRowSelectionChange?: OnChangeFn<RowSelectionState>
+  getRowId?: TableOptions<T>['getRowId']
+  renderBulkActions?: (table: Table<T>) => ReactNode
+  showMobileBulkActions?: boolean
+  mobileProps?: DataTablePageProps<T>['mobileProps']
 }) {
   const { t } = useTranslation()
   const { table } = useDataTable({
@@ -44,21 +69,44 @@ export function PromotionTable<T>(props: {
     onPaginationChange: (updater) => {
       if (!props.fetching) props.onPaginationChange(updater)
     },
+    onColumnFiltersChange: props.onColumnFiltersChange,
+    columnFilters: props.columnFilters,
     manualPagination: true,
     manualFiltering: true,
     enableSorting: false,
-    enableRowSelection: false,
+    enableRowSelection: props.enableRowSelection ?? false,
+    rowSelection: props.rowSelection,
+    onRowSelectionChange: props.onRowSelectionChange,
+    getRowId: props.getRowId,
   })
+  const toolbar = props.toolbarProps ? (
+    <DataTableToolbar table={table} {...props.toolbarProps} />
+  ) : null
+  if (props.error) {
+    return (
+      <div className='space-y-3'>
+        {toolbar}
+        <ErrorState
+          title={t('Failed to load Promotion Star data')}
+          onRetry={props.onRetry}
+        />
+      </div>
+    )
+  }
   return (
     <DataTablePage
       table={table}
       columns={props.columns}
-      toolbarProps={null}
+      toolbar={toolbar}
       isLoading={props.loading}
       isFetching={props.fetching}
-      emptyTitle={t('No records')}
+      emptyTitle={props.emptyTitle ?? t('No records')}
+      emptyDescription={props.emptyDescription}
       fixedHeight={false}
       paginationInFooter={false}
+      bulkActions={props.renderBulkActions?.(table)}
+      showMobileBulkActions={props.showMobileBulkActions}
+      mobileProps={props.mobileProps}
     />
   )
 }

@@ -117,14 +117,14 @@ func taskIsSubscription(task *model.Task) bool {
 }
 
 // taskAdjustFunding 调整任务的资金来源（钱包或订阅），delta > 0 表示扣费，delta < 0 表示退还。
-func taskAdjustFunding(task *model.Task, delta int) error {
+func taskAdjustFunding(task *model.Task, delta int, traces ...*model.PromotionStarFundingTrace) error {
 	if taskIsSubscription(task) {
 		return model.PostConsumeUserSubscriptionDelta(task.PrivateData.SubscriptionId, int64(delta))
 	}
 	if delta > 0 {
-		return model.DecreaseUserQuota(task.UserId, delta, false)
+		return model.DecreaseUserQuota(task.UserId, delta, false, traces...)
 	}
-	return model.IncreaseUserQuota(task.UserId, -delta, false)
+	return model.IncreaseUserQuota(task.UserId, -delta, false, traces...)
 }
 
 // taskAdjustTokenQuota 调整任务的令牌额度，delta > 0 表示扣费，delta < 0 表示退还。
@@ -264,7 +264,7 @@ func taskModelName(task *model.Task) string {
 // RefundTaskQuota 统一的任务失败退款逻辑。
 // 当异步任务失败时，退还资金与令牌额度，并回减用户和渠道用量。
 // 返回资金来源是否已成功退还；失败时保留 quota，供显式重试或人工对账。
-func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool {
+func RefundTaskQuota(ctx context.Context, task *model.Task, reason string, traces ...*model.PromotionStarFundingTrace) bool {
 	quota := task.Quota
 	if quota == 0 {
 		return true
@@ -272,16 +272,28 @@ func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool 
 
 	promotionKey := "task:" + task.TaskID
 	refundKey := ""
+	var trace *model.PromotionStarFundingTrace
 	if task.PrivateData.BillingSource != BillingSourceSubscription {
 		var err error
 		refundKey, err = beginPromotionWalletRefund(promotionKey, task.UserId, quota)
 		if err != nil {
 			logger.LogError(ctx, common.LogText("promotion refund capture failed: %s", err.Error()))
 		}
+		if refundKey != "" {
+			trace = model.NewPromotionStarFundingTrace(refundKey, task.UserId, model.PromotionStarFundingRefund)
+		} else if len(traces) > 0 {
+			trace = traces[0]
+		} else {
+			trace = beginPromotionTaskCompletion(task)
+		}
+		if err != nil {
+			trace.Invalidate("Refund event capture failed")
+		}
 	}
 
 	// 1. 退还资金来源（钱包或订阅）
-	if err := taskAdjustFunding(task, -quota); err != nil {
+	if err := taskAdjustFunding(task, -quota, trace); err != nil {
+		trace.Seal(quota, false)
 		logger.LogWarn(ctx, common.LogText("failed to refund the funding source, task %s: %s", task.TaskID, err.Error()))
 		finishPromotionWalletRefund(promotionKey, refundKey, quota, false)
 		return false
@@ -314,7 +326,12 @@ func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool 
 	// 回写失败必须显式告警，避免漏掉潜在的重复退款风险。
 	task.Quota = 0
 	if err := task.UpdateQuota(); err != nil {
+		trace.Invalidate("Refund succeeded but task quota persistence failed")
 		logger.LogError(ctx, common.LogText("refund succeeded but clearing the task quota failed, task %s: %s", task.TaskID, err.Error()))
+	} else if refundKey != "" {
+		trace.Seal(quota, true)
+	} else {
+		trace.Seal(0, true)
 	}
 	return true
 }
@@ -324,7 +341,13 @@ func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool 
 // reason 写入日志内容（例如按 token 重算或 adaptor 调整）。
 // clamps 可选：若计算 actualQuota 时发生额度饱和，将其记入日志 admin_info（仅管理员可见）。
 func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int, reason *common.Message, clamps ...*common.QuotaClamp) {
+	trace := beginPromotionTaskCompletion(task)
+	recalculateTaskQuota(ctx, task, actualQuota, reason, trace, clamps...)
+}
+
+func recalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int, reason *common.Message, trace *model.PromotionStarFundingTrace, clamps ...*common.QuotaClamp) {
 	if actualQuota < 0 {
+		trace.Invalidate("Final task quota is negative")
 		return
 	}
 	preConsumedQuota := task.Quota
@@ -333,7 +356,7 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int
 	if quotaDelta == 0 {
 		logger.LogInfo(ctx, common.LogText("task %s pre-consumed quota matches the actual quota (%s, %s)",
 			task.TaskID, logger.LogQuota(actualQuota), reason.Error()))
-		RecordPromotionStarTaskCompletion(task)
+		RecordPromotionStarTaskCompletion(task, trace)
 		return
 	}
 
@@ -346,7 +369,8 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int
 	))
 
 	// 调整资金来源
-	if err := taskAdjustFunding(task, quotaDelta); err != nil {
+	if err := taskAdjustFunding(task, quotaDelta, trace); err != nil {
+		trace.Seal(actualQuota, false)
 		logger.LogError(ctx, common.LogText("failed to adjust funding for the difference, task %s: %s", task.TaskID, err.Error()))
 		finishPromotionWalletConsumption("task:"+task.TaskID, actualQuota, false)
 		return
@@ -357,10 +381,11 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int
 
 	task.Quota = actualQuota
 	if err := task.UpdateQuota(); err != nil {
+		trace.Invalidate("Settled task quota persistence failed")
 		logger.LogError(ctx, common.LogText("failed to write back the settled task quota, task %s: %s", task.TaskID, err.Error()))
 		finishPromotionWalletConsumption("task:"+task.TaskID, actualQuota, false)
 	} else {
-		RecordPromotionStarTaskCompletion(task)
+		RecordPromotionStarTaskCompletion(task, trace)
 	}
 
 	// 提交阶段已经累计过一次请求；结算阶段只调整最终用量。
@@ -400,7 +425,7 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int
 // RecalculateTaskQuotaByTokens 根据实际 token 消耗重新计费（异步差额结算）。
 // 当任务成功且返回了 totalTokens 时，根据模型倍率和分组倍率重新计算实际扣费额度，
 // 与预扣费的差额进行补扣或退还。支持钱包和订阅计费来源。
-func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTokens int) bool {
+func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTokens int, traces ...*model.PromotionStarFundingTrace) bool {
 	if totalTokens <= 0 {
 		return false
 	}
@@ -451,7 +476,13 @@ func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTo
 		"group_ratio":      fmt.Sprintf("%.2f", finalGroupRatio),
 		"other_multiplier": fmt.Sprintf("%.4f", otherMultiplier),
 	})
-	RecalculateTaskQuota(ctx, task, actualQuota, reason, clamp)
+	var trace *model.PromotionStarFundingTrace
+	if len(traces) > 0 {
+		trace = traces[0]
+	} else {
+		trace = beginPromotionTaskCompletion(task)
+	}
+	recalculateTaskQuota(ctx, task, actualQuota, reason, trace, clamp)
 	return true
 }
 

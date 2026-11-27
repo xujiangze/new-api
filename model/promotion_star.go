@@ -71,31 +71,37 @@ type PromotionStarProfileInput struct {
 // Quota strings use TEXT so SQLite cannot coerce exact arithmetic to floats.
 // An inviter is captured before funding; eligibility is resolved on finalization.
 type PromotionStarEvent struct {
-	ID                      int64  `json:"-" gorm:"primaryKey"`
-	KeyHash                 string `json:"-" gorm:"type:char(64);not null;uniqueIndex"`
-	EventKey                string `json:"-" gorm:"type:varchar(128);not null"`
-	Kind                    string `json:"-" gorm:"type:varchar(16);not null"`
-	Source                  string `json:"-" gorm:"type:varchar(32);not null"`
-	UserID                  int    `json:"-" gorm:"not null;index"`
-	PromoterUserID          int    `json:"-" gorm:"not null;index"`
-	OriginalEventID         int64  `json:"-" gorm:"not null;index"`
-	OriginalEventKey        string `json:"-" gorm:"type:varchar(128);not null"`
-	State                   string `json:"-" gorm:"type:varchar(16);not null;index:,composite:work,priority:1"`
-	FinalizedState          string `json:"-" gorm:"type:varchar(16);not null"`
-	ReservationConfirmed    bool   `json:"-" gorm:"not null"`
-	ReservationQuota        string `json:"-" gorm:"type:text;not null"`
-	Quota                   string `json:"-" gorm:"type:text;not null"`
-	CommissionQuota         string `json:"-" gorm:"type:text;not null"`
-	RefundedQuota           string `json:"-" gorm:"type:text;not null"`
-	ReversedCommissionQuota string `json:"-" gorm:"type:text;not null"`
-	SettledAtMS             int64  `json:"-" gorm:"not null"`
-	RuleID                  int64  `json:"-" gorm:"not null"`
-	RateBPS                 int    `json:"-" gorm:"not null"`
-	InternalEvidence        string `json:"-" gorm:"type:text;not null"`
-	ReviewReason            string `json:"-" gorm:"type:text;not null"`
-	CreatedAtMS             int64  `json:"-" gorm:"not null"`
-	UpdatedAtMS             int64  `json:"-" gorm:"not null"`
-	ProcessedAtMS           int64  `json:"-" gorm:"not null"`
+	ID                        int64  `json:"-" gorm:"primaryKey"`
+	KeyHash                   string `json:"-" gorm:"type:char(64);not null;uniqueIndex"`
+	EventKey                  string `json:"-" gorm:"type:varchar(128);not null"`
+	Kind                      string `json:"-" gorm:"type:varchar(16);not null"`
+	Source                    string `json:"-" gorm:"type:varchar(32);not null"`
+	UserID                    int    `json:"-" gorm:"not null;index"`
+	PromoterUserID            int    `json:"-" gorm:"not null;index;index:,composite:promoter_settled,priority:1"`
+	OriginalEventID           int64  `json:"-" gorm:"not null;index"`
+	OriginalEventKey          string `json:"-" gorm:"type:varchar(128);not null"`
+	State                     string `json:"-" gorm:"type:varchar(16);not null;index:,composite:work,priority:1"`
+	FinalizedState            string `json:"-" gorm:"type:varchar(16);not null"`
+	ReservationConfirmed      bool   `json:"-" gorm:"not null"`
+	ReservationQuota          string `json:"-" gorm:"type:text;not null"`
+	Quota                     string `json:"-" gorm:"type:text;not null"`
+	CommissionQuota           string `json:"-" gorm:"type:text;not null"`
+	RefundedQuota             string `json:"-" gorm:"type:text;not null"`
+	ReversedCommissionQuota   string `json:"-" gorm:"type:text;not null"`
+	SettledAtMS               int64  `json:"-" gorm:"not null;index:,composite:promoter_settled,priority:2"`
+	RuleID                    int64  `json:"-" gorm:"not null"`
+	RateBPS                   int    `json:"-" gorm:"not null"`
+	InternalEvidence          string `json:"-" gorm:"type:text;not null"`
+	ReviewReason              string `json:"-" gorm:"type:text;not null"`
+	AutoReviewPolicyVersion   int64  `json:"-" gorm:"not null;default:0;index"`
+	AutoReviewedPolicyVersion int64  `json:"-" gorm:"not null;default:0"`
+	AutoReviewedAtMS          int64  `json:"-" gorm:"not null;default:0"`
+	AutoReviewActor           string `json:"-" gorm:"type:varchar(16);not null;default:''"`
+	FundingCaptureMode        string `json:"-" gorm:"type:varchar(16);not null;default:''"`
+	FundingInvalidAtMS        int64  `json:"-" gorm:"not null;default:0"`
+	CreatedAtMS               int64  `json:"-" gorm:"not null"`
+	UpdatedAtMS               int64  `json:"-" gorm:"not null"`
+	ProcessedAtMS             int64  `json:"-" gorm:"not null"`
 }
 
 type PromotionStarEventInput struct {
@@ -210,12 +216,20 @@ type PromotionStarSummaryEntry struct {
 	PublicReason    string `json:"public_reason"`
 }
 
+// UserID selects the promoter. Record matches one original record ID together
+// with its refund. A range places unsettled events by their creation time.
 type PromotionStarEventQuery struct {
 	UnresolvedOnly bool
 	State          string
 	UserID         int
 	InviteeUserID  int
 	Source         string
+	Kind           string
+	RuleID         int64
+	Reason         string
+	Record         string
+	FromMS         int64
+	ToMS           int64
 	Offset         int
 	Limit          int
 }

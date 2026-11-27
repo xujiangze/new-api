@@ -690,6 +690,8 @@
   "plugin login failed: plugin=%s channel_id=%d step=%s category=%s": "插件登录失败: plugin=%s channel_id=%d step=%s category=%s",
   "pprof enabled": "已启用 pprof",
   "pre-consumed quota matches the actual quota, no adjustment: %s (per-request billing)": "预扣费与实际消耗一致，无需调整：%s（按次计费）",
+  "promotion automatic reconciliation failed: %s": "推广之星自动核对失败：%s",
+  "promotion star wallet evidence capture failed: %s": "推广之星钱包落账凭证记录失败：%s",
   "quota saturation on consume log: op=%s kind=%s original=%g clamped=%d user=%d model=%s": "消费日志: 额度超出上限，已按上限记录: op=%s kind=%s original=%g clamped=%d user=%d model=%s",
   "rate limit check failed (key=%s): %v": "限流检查失败 (key=%s): %v",
   "rate limit check failed (mark=%s): %v": "限流检查失败 (mark=%s): %v",

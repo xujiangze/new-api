@@ -17,7 +17,11 @@ func InitializePromotionStar(db *gorm.DB) error {
 		return fmt.Errorf("%w: primary database is required", ErrPromotionStarInvalid)
 	}
 	promotionStarReadyDB.Store(nil)
-	for _, table := range []any{&PromotionStarProfile{}, &PromotionStarRule{}, &PromotionStarEvent{}, &PromotionStarLedgerEntry{}, &PromotionStarDaily{}} {
+	for _, table := range []any{
+		&PromotionStarProfile{}, &PromotionStarRule{}, &PromotionStarEvent{}, &PromotionStarLedgerEntry{}, &PromotionStarDaily{},
+		&PromotionStarAutoPolicy{}, &PromotionStarAutoPolicyChange{}, &PromotionStarFundingCapture{}, &PromotionStarWalletIntent{}, &PromotionStarWalletReceipt{},
+		&PromotionStarReviewBatch{}, &PromotionStarReviewBatchItem{},
+	} {
 		if !db.Migrator().HasTable(table) {
 			return fmt.Errorf("promotion star schema is not initialized: %T", table)
 		}

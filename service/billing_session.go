@@ -35,6 +35,7 @@ type BillingSession struct {
 	extraReserved    int    // 发送前补充预扣的额度（订阅退款时需要单独回滚）
 	trusted          bool   // 是否命中信任额度旁路
 	fundingSettled   bool   // funding.Settle 已成功，资金来源已提交
+	fundingQuota     int    // 资金来源已提交的最终额度，与令牌调整是否成功无关
 	settled          bool   // Settle 全部完成（资金 + 令牌）
 	refunded         bool   // Refund 已调用
 	lang             string // 请求声明的语言，为空表示未声明
@@ -50,21 +51,28 @@ func (s *BillingSession) Settle(actualQuota int) error {
 	if s.settled {
 		return nil
 	}
+	var trace *model.PromotionStarFundingTrace
+	if funding, ok := s.funding.(*WalletFunding); ok {
+		trace = funding.trace
+	}
 	delta := actualQuota - s.preConsumedQuota
 	if delta == 0 {
+		s.fundingSettled = true
+		s.fundingQuota = actualQuota
 		s.settled = true
-		recordPromotionRelaySettlement(s.relayInfo, actualQuota, true)
+		recordPromotionRelaySettlement(s.relayInfo, actualQuota, true, trace)
 		return nil
 	}
 	// 1) 调整资金来源（仅在尚未提交时执行，防止重复调用）
 	if !s.fundingSettled {
 		if err := s.funding.Settle(delta); err != nil {
-			recordPromotionRelaySettlement(s.relayInfo, actualQuota, false)
+			recordPromotionRelaySettlement(s.relayInfo, actualQuota, false, trace)
 			return err
 		}
 		s.fundingSettled = true
+		s.fundingQuota = actualQuota
 	}
-	recordPromotionRelaySettlement(s.relayInfo, actualQuota, true)
+	recordPromotionRelaySettlement(s.relayInfo, actualQuota, true, trace)
 	// 2) 调整令牌额度
 	var tokenErr error
 	if !s.relayInfo.IsPlayground {
@@ -112,20 +120,28 @@ func (s *BillingSession) Refund(c *gin.Context) {
 	subscriptionId := s.relayInfo.SubscriptionId
 	funding := s.funding
 	promotionKey := ""
+	var trace *model.PromotionStarFundingTrace
 	preConsumedQuota := s.preConsumedQuota
+	if wallet, ok := funding.(*WalletFunding); ok {
+		trace = wallet.trace
+	}
 	if funding.Source() == BillingSourceWallet && !s.relayInfo.IsChannelTest && model.PromotionStarReady() {
 		promotionKey = promotionRelayEventKey(s.relayInfo)
 	}
 
 	gopool.Go(func() {
-		// 1) 退还资金来源
+		// 1) 退还资金来源。收据和封存必须等待实际退款，而非 Refund 返回。
 		if err := funding.Refund(); err != nil {
+			trace.Seal(preConsumedQuota, false)
 			common.SysLog(common.LogText("error refunding billing source: %s", err.Error()))
 			if promotionKey != "" {
 				finishPromotionWalletConsumption(promotionKey, preConsumedQuota, false)
 			}
-		} else if promotionKey != "" {
-			finishPromotionWalletConsumption(promotionKey, 0, true)
+		} else {
+			fundingApplied := trace.Seal(0, true) == nil
+			if promotionKey != "" {
+				finishPromotionWalletConsumption(promotionKey, 0, fundingApplied)
+			}
 		}
 		if extraReserved > 0 && funding.Source() == BillingSourceSubscription && subscriptionId > 0 {
 			if err := model.PostConsumeUserSubscriptionDelta(subscriptionId, -int64(extraReserved)); err != nil {
@@ -292,7 +308,7 @@ func (s *BillingSession) reserveFunding(delta int, requireAvailableQuota bool) e
 		// 全额无条件扣减，余额不足的部分记为欠费（余额可为负），不中断请求，
 		// 保证日志记录的预扣额度与用户余额的实际变动始终对账一致。
 		// DecreaseUserQuota 仅在数据库错误时失败。
-		if err := model.DecreaseUserQuota(funding.userId, delta, false); err != nil {
+		if err := model.DecreaseUserQuota(funding.userId, delta, false, funding.trace); err != nil {
 			return types.NewError(err, types.ErrorCodeUpdateDataError, types.ErrOptionWithSkipRetry())
 		}
 		funding.consumed += delta
@@ -316,7 +332,7 @@ func (s *BillingSession) reserveFunding(delta int, requireAvailableQuota bool) e
 func (s *BillingSession) rollbackFundingReserve(delta int) {
 	switch funding := s.funding.(type) {
 	case *WalletFunding:
-		if err := model.IncreaseUserQuota(funding.userId, delta, false); err != nil {
+		if err := model.IncreaseUserQuota(funding.userId, delta, false, funding.trace); err != nil {
 			common.SysLog(common.LogText("error rolling back wallet funding reserve: %s", err.Error()))
 		} else {
 			funding.consumed -= delta
@@ -425,18 +441,26 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
 				types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
 		}
 		relayInfo.UserQuota = userQuota
+		var trace *model.PromotionStarFundingTrace
 		if model.PromotionStarReady() && !relayInfo.IsChannelTest {
-			if err := beginPromotionWalletConsumption(relayInfo.UserId, promotionRelayEventKey(relayInfo)); err != nil {
+			key := promotionRelayEventKey(relayInfo)
+			if err := beginPromotionWalletConsumption(relayInfo.UserId, key); err != nil {
 				return nil, types.NewError(err, types.ErrorCodeUpdateDataError, types.ErrOptionWithSkipRetry())
 			}
+			phase := model.PromotionStarFundingCharge
+			if relayInfo.TaskRelayInfo != nil && relayInfo.PublicTaskID != "" {
+				phase = model.PromotionStarFundingReservation
+			}
+			trace = model.NewPromotionStarFundingTrace(key, relayInfo.UserId, phase)
 		}
 
 		session := &BillingSession{
 			relayInfo: relayInfo,
-			funding:   &WalletFunding{userId: relayInfo.UserId},
+			funding:   &WalletFunding{userId: relayInfo.UserId, trace: trace},
 			lang:      i18n.StatedLang(c),
 		}
 		if apiErr := session.preConsume(c, preConsumedQuota); apiErr != nil {
+			trace.Seal(0, false)
 			return nil, apiErr
 		}
 		return session, nil

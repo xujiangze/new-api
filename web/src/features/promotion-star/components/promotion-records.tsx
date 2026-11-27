@@ -16,12 +16,14 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { Link } from '@tanstack/react-router'
 import type { ColumnDef } from '@tanstack/react-table'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { TruncatedCell } from '@/components/data-table'
 import { ErrorState } from '@/components/error-state'
+import { Button } from '@/components/ui/button'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
 
@@ -217,6 +219,47 @@ export function PromotionLedger(props: {
       meta: { label: t('Public reason') },
     },
   ]
+  if (scope === 'admin' && props.targetId !== undefined) {
+    const userId = props.targetId
+    columns.push({
+      id: 'reconciliation',
+      header: t('Reconciliation details'),
+      cell: ({ row }) => (
+        <Button
+          variant='outline'
+          size='sm'
+          render={
+            <Link
+              to='/promotion-star-admin/$userId'
+              params={{ userId: String(userId) }}
+              search={{
+                tab: 'events',
+                start_date: row.original.day,
+                end_date: row.original.day,
+                invitee_user_id: row.original.invitee_user_id || undefined,
+                rule_id: row.original.rule_id || undefined,
+                state:
+                  row.original.kind === 'adjustment' ? undefined : 'processed',
+                kind:
+                  row.original.kind === 'adjustment'
+                    ? undefined
+                    : (row.original.kind as 'consumption' | 'refund'),
+                source:
+                  row.original.kind === 'adjustment'
+                    ? undefined
+                    : (row.original.source as
+                        | 'wallet_usage'
+                        | 'subscription_balance'),
+              }}
+            />
+          }
+        >
+          {t('Reconciliation details')}
+        </Button>
+      ),
+      meta: { label: t('Reconciliation details') },
+    })
+  }
   if (query.isError) {
     return (
       <ErrorState

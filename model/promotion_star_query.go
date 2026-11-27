@@ -22,24 +22,41 @@ type PromotionStarProcessingStatus struct {
 }
 
 func promotionStarDailyQuery(userID int, q PromotionStarQuery) (*gorm.DB, error) {
-	if userID <= 0 || q.FromMS < 0 || q.ToMS < 0 || (q.ToMS > 0 && q.FromMS >= q.ToMS) || q.Offset < 0 || q.Limit < 0 || q.Limit > 200 {
+	if userID <= 0 || q.Offset < 0 || q.Limit < 0 || q.Limit > 200 {
 		return nil, ErrPromotionStarInvalid
 	}
+	fromDay, toDay, err := promotionStarDayRange(q)
+	if err != nil {
+		return nil, err
+	}
 	db := DB.Model(&PromotionStarDaily{}).Where("user_id = ?", userID)
-	for _, bound := range []struct {
-		ms       int64
-		operator string
-	}{{q.FromMS, ">="}, {q.ToMS, "<"}} {
-		if bound.ms == 0 {
-			continue
-		}
-		date := time.UnixMilli(bound.ms).In(promotionStarLocation)
-		if date.Hour() != 0 || date.Minute() != 0 || date.Second() != 0 || date.Nanosecond() != 0 {
-			return nil, fmt.Errorf("%w: range must use Asia/Shanghai day boundaries", ErrPromotionStarInvalid)
-		}
-		db = db.Where("day "+bound.operator+" ?", date.Format("2006-01-02"))
+	if fromDay != "" {
+		db = db.Where("day >= ?", fromDay)
+	}
+	if toDay != "" {
+		db = db.Where("day < ?", toDay)
 	}
 	return db, nil
+}
+
+// promotionStarDayRange converts Asia/Shanghai day-aligned bounds to the
+// [from, to) calendar days used by aggregates. A zero bound stays open.
+func promotionStarDayRange(q PromotionStarQuery) (string, string, error) {
+	if q.FromMS < 0 || q.ToMS < 0 || (q.ToMS > 0 && q.FromMS >= q.ToMS) {
+		return "", "", ErrPromotionStarInvalid
+	}
+	var days [2]string
+	for i, ms := range []int64{q.FromMS, q.ToMS} {
+		if ms == 0 {
+			continue
+		}
+		date := time.UnixMilli(ms).In(promotionStarLocation)
+		if date.Hour() != 0 || date.Minute() != 0 || date.Second() != 0 || date.Nanosecond() != 0 {
+			return "", "", fmt.Errorf("%w: range must use Asia/Shanghai day boundaries", ErrPromotionStarInvalid)
+		}
+		days[i] = date.Format("2006-01-02")
+	}
+	return days[0], days[1], nil
 }
 
 type promotionStarTotals struct {
@@ -223,24 +240,9 @@ func GetPromotionStarProcessingStatus(userID int) (*PromotionStarProcessingStatu
 }
 
 func ListPromotionStarEvents(q PromotionStarEventQuery) ([]PromotionStarAdminEvent, int64, error) {
-	if q.Offset < 0 || q.Limit < 0 || q.Limit > 200 || q.UserID < 0 || q.InviteeUserID < 0 {
-		return nil, 0, ErrPromotionStarInvalid
-	}
-	query := DB.Model(&PromotionStarEvent{})
-	if q.UnresolvedOnly {
-		query = query.Where("state IN ?", []string{PromotionStarEventProvisional, PromotionStarEventReview})
-	}
-	if q.State != "" {
-		query = query.Where("state = ?", q.State)
-	}
-	if q.Source != "" {
-		query = query.Where("source = ?", q.Source)
-	}
-	if q.UserID > 0 {
-		query = query.Where("promoter_user_id = ?", q.UserID)
-	}
-	if q.InviteeUserID > 0 {
-		query = query.Where("user_id = ?", q.InviteeUserID)
+	query, err := promotionStarEventScope(q)
+	if err != nil {
+		return nil, 0, err
 	}
 	var total int64
 	if err := query.Count(&total).Error; err != nil {
@@ -251,6 +253,6 @@ func ListPromotionStarEvents(q PromotionStarEventQuery) ([]PromotionStarAdminEve
 		limit = 20
 	}
 	rows := make([]PromotionStarAdminEvent, 0)
-	err := query.Select("id, event_key, original_event_key, kind, source, state, promoter_user_id AS user_id, user_id AS invitee_user_id, quota, settled_at_ms, created_at_ms, updated_at_ms, rule_id, rate_bps, review_reason").Order("id DESC").Offset(q.Offset).Limit(limit).Scan(&rows).Error
+	err = query.Select("id, event_key, original_event_key, kind, source, state, promoter_user_id AS user_id, user_id AS invitee_user_id, quota, settled_at_ms, created_at_ms, updated_at_ms, rule_id, rate_bps, review_reason").Order("id DESC").Offset(q.Offset).Limit(limit).Scan(&rows).Error
 	return rows, total, err
 }

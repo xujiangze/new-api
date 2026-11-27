@@ -19,6 +19,12 @@ func registerPromotionStarRoutes(apiRouter *gin.RouterGroup) {
 	admin.GET("/profiles/:user_id/invitees", controller.ListPromotionStarInvitees)
 	admin.GET("/profiles/:user_id/ledger", controller.ListPromotionStarLedger)
 	admin.GET("/profiles/:user_id/rules", controller.ListPromotionStarRules)
+	admin.GET("/profiles/:user_id/events", controller.ListPromotionStarReconciliationEvents)
+	admin.GET("/profiles/:user_id/adjustments", controller.ListPromotionStarAdjustments)
+	admin.GET("/profiles/:user_id/reconciliation", controller.GetPromotionStarReconciliation)
+	admin.GET("/profiles/:user_id/auto-review", controller.GetPromotionStarAutoReviewPolicy)
+	admin.GET("/review-batches/:id", controller.GetPromotionStarReviewBatch)
+	admin.GET("/records", controller.LookupPromotionStarRecord)
 	admin.GET("/review-events", controller.ListPromotionStarReviewEvents)
 
 	writes := admin.Group("", middleware.CriticalRateLimit(), middleware.UserCriticalRateLimit("promotion-star-admin"))
@@ -27,4 +33,7 @@ func registerPromotionStarRoutes(apiRouter *gin.RouterGroup) {
 	writes.POST("/profiles/:user_id/suspend", controller.SuspendPromotionStar)
 	writes.POST("/profiles/:user_id/adjustments", controller.AdjustPromotionStarCommission)
 	writes.POST("/review-events/:id/resolve", controller.ResolvePromotionStarReviewEvent)
+	writes.POST("/review-batches/preview", controller.PreviewPromotionStarReviewBatch)
+	writes.POST("/review-batches/:id/execute", controller.ExecutePromotionStarReviewBatch)
+	writes.PATCH("/profiles/:user_id/auto-review", controller.SetPromotionStarAutoReviewPolicy)
 }

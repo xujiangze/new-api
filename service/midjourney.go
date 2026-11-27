@@ -75,13 +75,18 @@ func SettleMidjourneyTaskBilling(relayInfo *relaycommon.RelayInfo, task *model.M
 	if err := beginPromotionWalletConsumption(task.UserId, promotionKey); err != nil {
 		common.SysError(common.LogText("promotion Midjourney consumption capture failed: %s", err.Error()))
 	}
-	result, billingErr := postConsumeQuotaWithResult(relayInfo, task.Quota, 0, true)
+	var trace *model.PromotionStarFundingTrace
+	if model.PromotionStarReady() && !relayInfo.IsChannelTest {
+		trace = model.NewPromotionStarFundingTrace(promotionKey, task.UserId, model.PromotionStarFundingReservation)
+	}
+	result, billingErr := postConsumeQuotaWithResult(relayInfo, task.Quota, 0, true, trace)
 	if model.PromotionStarReady() {
 		if err := model.RecordPromotionStarReservation(nil, promotionKey, strconv.Itoa(task.Quota), result.FundingApplied && !common.BatchUpdateEnabled); err != nil {
 			common.SysError(common.LogText("promotion Midjourney reservation recording failed: %s", err.Error()))
 		}
 	}
 	if !result.FundingApplied {
+		trace.Seal(task.Quota, false)
 		task.Quota = 0
 		task.TokenId = 0
 		task.BillingChannelId = 0
@@ -96,8 +101,10 @@ func SettleMidjourneyTaskBilling(relayInfo *relaycommon.RelayInfo, task *model.M
 		task.TokenId = relayInfo.TokenId
 	}
 	if updateErr := task.UpdateBillingState(); updateErr != nil {
+		trace.Invalidate("Midjourney billing state persistence failed")
 		return true, errors.Join(billingErr, fmt.Errorf("update Midjourney billing state: %w", updateErr))
 	}
+	trace.Seal(task.Quota, true)
 	RecordPromotionStarMidjourneyCompletion(task)
 	return true, billingErr
 }
@@ -114,7 +121,19 @@ func RefundMidjourneyQuota(ctx context.Context, task *model.Midjourney, reason s
 	if err != nil {
 		logger.LogError(ctx, common.LogText("promotion refund capture failed: %s", err.Error()))
 	}
-	if err := model.IncreaseUserQuota(task.UserId, quota, false); err != nil {
+	traceKey, phase := promotionKey, model.PromotionStarFundingCompletion
+	if refundKey != "" {
+		traceKey, phase = refundKey, model.PromotionStarFundingRefund
+	}
+	var trace *model.PromotionStarFundingTrace
+	if model.PromotionStarReady() {
+		trace = model.NewPromotionStarFundingTrace(traceKey, task.UserId, phase)
+	}
+	if err != nil {
+		trace.Invalidate("Midjourney refund event capture failed")
+	}
+	if err := model.IncreaseUserQuota(task.UserId, quota, false, trace); err != nil {
+		trace.Seal(quota, false)
 		logger.LogWarn(ctx, common.LogText("failed to refund Midjourney user quota, task %s: %s", task.MjId, err.Error()))
 		finishPromotionWalletRefund(promotionKey, refundKey, quota, false)
 		return false
@@ -148,7 +167,12 @@ func RefundMidjourneyQuota(ctx context.Context, task *model.Midjourney, reason s
 
 	task.Quota = 0
 	if err := task.UpdateBillingState(); err != nil {
+		trace.Invalidate("Midjourney refund succeeded but quota persistence failed")
 		logger.LogError(ctx, common.LogText("Midjourney refund succeeded but clearing the quota failed, task %s: %s", task.MjId, err.Error()))
+	} else if refundKey != "" {
+		trace.Seal(quota, true)
+	} else {
+		trace.Seal(0, true)
 	}
 	return true
 }

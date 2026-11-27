@@ -104,19 +104,31 @@ func cacheApplyTokenQuotaDelta(id int, key string, delta int64) (cacheQuotaResul
 
 // persistUserQuotaDelta 把已在缓存侧预扣成功的增量落库；批量模式下入队，
 // 直写模式下要求行存在（用户已删除时报错，交由调用方补偿缓存）。
-func persistUserQuotaDelta(id int, delta int) error {
+func persistUserQuotaDelta(id int, delta int, operations ...*promotionStarWalletOperation) error {
 	if common.BatchUpdateEnabled {
-		addNewRecord(BatchUpdateTypeUserQuota, id, delta)
+		addNewRecord(BatchUpdateTypeUserQuota, id, delta, operations...)
 		return nil
 	}
-	result := DB.Model(&User{}).Where("id = ?", id).Update("quota", gorm.Expr("quota + ?", delta))
-	if result.Error != nil {
-		return result.Error
-	}
-	if result.RowsAffected != 1 {
-		return gorm.ErrRecordNotFound
-	}
-	return nil
+	_, err := promotionStarWalletTransaction(operations, func(tx *gorm.DB) (bool, error) {
+		result := tx.Model(&User{}).Where("id = ?", id).Update("quota", gorm.Expr("quota + ?", delta))
+		if result.Error != nil {
+			return false, result.Error
+		}
+		if result.RowsAffected != 1 {
+			if len(operations) == 0 || len(operations) == 1 && operations[0] == nil {
+				return false, gorm.ErrRecordNotFound
+			}
+			var count int64
+			if err := tx.Model(&User{}).Where("id = ?", id).Count(&count).Error; err != nil {
+				return false, err
+			}
+			if count != 1 {
+				return false, gorm.ErrRecordNotFound
+			}
+		}
+		return true, nil
+	})
+	return err
 }
 
 func persistTokenQuotaDelta(id int, delta int) error {
@@ -140,11 +152,13 @@ func persistTokenQuotaDelta(id int, delta int) error {
 	return nil
 }
 
-func reserveUserQuotaDB(id int, quota int) (bool, error) {
-	result := DB.Model(&User{}).
-		Where("id = ? AND quota >= ?", id, quota).
-		Update("quota", gorm.Expr("quota - ?", quota))
-	return result.RowsAffected == 1, result.Error
+func reserveUserQuotaDB(id int, quota int, operations ...*promotionStarWalletOperation) (bool, error) {
+	return promotionStarWalletTransaction(operations, func(tx *gorm.DB) (bool, error) {
+		result := tx.Model(&User{}).
+			Where("id = ? AND quota >= ?", id, quota).
+			Update("quota", gorm.Expr("quota - ?", quota))
+		return result.RowsAffected == 1, result.Error
+	})
 }
 
 func reserveTokenQuotaDB(id int, quota int) (bool, error) {
@@ -161,15 +175,19 @@ func reserveTokenQuotaDB(id int, quota int) (bool, error) {
 // TryReserveUserQuota atomically checks and deducts a user's wallet quota.
 // 缓存命中时以缓存余额为准（避免批量模式下过期的数据库余额放大并发超扣）；
 // Redis 异常或水合失败时降级为数据库条件更新，保证服务可用。
-func TryReserveUserQuota(id int, quota int) (bool, error) {
+func TryReserveUserQuota(id int, quota int, traces ...*PromotionStarFundingTrace) (bool, error) {
 	if quota < 0 {
+		for _, trace := range traces {
+			_ = trace.Invalidate("Wallet reservation was rejected")
+		}
 		return false, errors.New("quota cannot be negative")
 	}
 	if quota == 0 {
 		return true, nil
 	}
+	operation := promotionStarBeginWalletOperation(id, -quota, traces)
 	if !common.RedisEnabled {
-		return reserveUserQuotaDB(id, quota)
+		return reserveUserQuotaDB(id, quota, operation)
 	}
 
 	result, err := cacheTryReserveUserQuota(id, int64(quota))
@@ -182,12 +200,13 @@ func TryReserveUserQuota(id int, quota int) (bool, error) {
 		if err != nil {
 			common.SysLog(common.LogText("user quota cache reserve unavailable, falling back to database: %s", err.Error()))
 		}
-		return reserveUserQuotaDB(id, quota)
+		return reserveUserQuotaDB(id, quota, operation)
 	}
 	if result == cacheQuotaInsufficient {
+		promotionStarInvalidateWalletOperations([]*promotionStarWalletOperation{operation}, "Wallet reservation was not applied")
 		return false, nil
 	}
-	if err = persistUserQuotaDelta(id, -quota); err != nil {
+	if err = persistUserQuotaDelta(id, -quota, operation); err != nil {
 		compensated, compensateErr := cacheApplyUserQuotaDelta(id, int64(quota))
 		if compensateErr != nil || compensated != cacheQuotaOK {
 			common.SysError(common.LogText("failed to compensate reserved user quota: result=%d error=%v", compensated, compensateErr))

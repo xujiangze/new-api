@@ -381,6 +381,13 @@ func migrateDB() error {
 		&PromotionStarEvent{},
 		&PromotionStarLedgerEntry{},
 		&PromotionStarDaily{},
+		&PromotionStarAutoPolicy{},
+		&PromotionStarAutoPolicyChange{},
+		&PromotionStarFundingCapture{},
+		&PromotionStarWalletIntent{},
+		&PromotionStarWalletReceipt{},
+		&PromotionStarReviewBatch{},
+		&PromotionStarReviewBatchItem{},
 	)
 	if err != nil {
 		return err

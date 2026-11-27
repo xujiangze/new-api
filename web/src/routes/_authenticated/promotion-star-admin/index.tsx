@@ -20,8 +20,21 @@ import { createFileRoute } from '@tanstack/react-router'
 
 import { PromotionStarAdmin } from '@/features/promotion-star/admin'
 import { requirePromotionAccess } from '@/features/promotion-star/lib/access'
+import { promotionManagementSearch } from '@/features/promotion-star/lib/admin-view'
 
 export const Route = createFileRoute('/_authenticated/promotion-star-admin/')({
   beforeLoad: () => requirePromotionAccess('admin'),
-  component: PromotionStarAdmin,
+  validateSearch: promotionManagementSearch,
+  component: PromotionStarAdminRoute,
 })
+
+function PromotionStarAdminRoute() {
+  const search = Route.useSearch()
+  const navigate = Route.useNavigate()
+  return (
+    <PromotionStarAdmin
+      search={search}
+      onSearchChange={(next) => void navigate({ search: next })}
+    />
+  )
+}

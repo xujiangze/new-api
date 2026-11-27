@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -27,12 +27,15 @@ import {
 } from '@/features/auth/secure-verification'
 import { handleServerError } from '@/lib/handle-server-error'
 import { AuthOperationError } from '@/lib/secure-verification'
-import { getServerErrorStatus } from '@/lib/server-error-message'
+import {
+  getServerErrorSources,
+  getServerErrorStatus,
+} from '@/lib/server-error-message'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { executePromotionCommand } from '../api'
 import { canViewPromotion } from '../lib/access'
-import type { PromotionCommand } from '../types'
+import type { PromotionCommandResult, PromotionWriteCommand } from '../types'
 import { usePromotionAccess } from './use-promotion-query'
 
 export function usePromotionCommand() {
@@ -45,7 +48,7 @@ export function usePromotionCommand() {
   const [busy, setBusy] = useState(false)
   const mutation = useMutation({
     mutationFn: (input: {
-      command: PromotionCommand
+      command: PromotionWriteCommand
       proof: string
       signal: AbortSignal
     }) => executePromotionCommand(input.command, input.proof, input.signal),
@@ -54,16 +57,35 @@ export function usePromotionCommand() {
     meta: { errorToast: false },
   })
 
-  useEffect(
-    () => () => {
+  const cancel = useCallback(() => {
+    operation.current?.abort()
+    operation.current = null
+    cancelVerification()
+    setBusy(false)
+  }, [cancelVerification])
+
+  useEffect(() => {
+    const unsubscribe = useAuthStore.subscribe((state) => {
+      if (
+        state.auth.user?.id !== access.actorId ||
+        !canViewPromotion(state.auth.user, 'admin')
+      ) {
+        cancel()
+      }
+    })
+    return () => {
+      unsubscribe()
       operation.current?.abort()
       operation.current = null
       cancelVerification()
-    },
-    [cancelVerification]
-  )
+    }
+  }, [access.actorId, cancel, cancelVerification])
 
-  const submit = async (command: PromotionCommand): Promise<boolean> => {
+  const submit = async (
+    command: PromotionWriteCommand,
+    onResult?: (result: PromotionCommandResult) => void,
+    onFailure?: (error: AuthOperationError) => void
+  ): Promise<boolean> => {
     const user = useAuthStore.getState().auth.user
     if (
       operation.current ||
@@ -76,7 +98,17 @@ export function usePromotionCommand() {
     operation.current = current
     setBusy(true)
     let request: VerificationOperation
-    if (command.action === 'review') {
+    if (command.action === 'review_batch') {
+      request = {
+        scope: 'admin.promotion_star.review_batch',
+        context: { batch_id: command.batch_id, ...command.payload },
+      }
+    } else if (command.action === 'auto_review') {
+      request = {
+        scope: 'admin.promotion_star.auto_review',
+        context: { user_id: command.user_id, ...command.payload },
+      }
+    } else if (command.action === 'review') {
       request = {
         scope: 'admin.promotion_star.review',
         context: { event_key: command.event_key, ...command.payload },
@@ -104,10 +136,16 @@ export function usePromotionCommand() {
       const proof = await verification.requestVerification({
         ...request,
         title: t('Verify Promotion Star change'),
-        description: t(
-          'Confirm the exact change for user {{id}}. This does not transfer wallet funds.',
-          { id: command.user_id }
-        ),
+        description:
+          command.action === 'review_batch'
+            ? t(
+                'Authorize only the frozen records in batch {{id}}. Confirmation queues commission processing; it does not pay wallet funds.',
+                { id: command.batch_id }
+              )
+            : t(
+                'Confirm the exact change for user {{id}}. This does not transfer wallet funds.',
+                { id: command.user_id }
+              ),
       })
       const actor = useAuthStore.getState().auth.user
       if (
@@ -119,20 +157,42 @@ export function usePromotionCommand() {
       ) {
         return false
       }
-      await mutation.mutateAsync({
+      const result = await mutation.mutateAsync({
         command,
         proof: proof.proof_token,
         signal: current.signal,
       })
-      if (operation.current !== current || current.signal.aborted) return false
+      const after = useAuthStore.getState().auth.user
+      if (
+        operation.current !== current ||
+        current.signal.aborted ||
+        after?.id !== access.actorId ||
+        !canViewPromotion(after, 'admin')
+      ) {
+        return false
+      }
+      onResult?.(result)
       await client.invalidateQueries({
         queryKey: ['promotion-star', access.actorId],
       })
-      if (operation.current !== current) return false
-      toast.success(t('Promotion Star change saved'))
+      if (operation.current !== current || current.signal.aborted) return false
+      if (command.action !== 'review_batch') {
+        toast.success(t('Promotion Star change saved'))
+      }
       return true
     } catch (error) {
-      const authError = AuthOperationError.from(error)
+      const safeError = AuthOperationError.from(error)
+      const code =
+        safeError.code ??
+        getServerErrorSources(error).find(
+          (source) => typeof source.code === 'string'
+        )?.code
+      const authError =
+        typeof code === 'string' && !safeError.code
+          ? new AuthOperationError(safeError.message, code, {
+              cause: safeError,
+            })
+          : safeError
       const revoked = [
         'PROMOTION_STAR_FORBIDDEN',
         'AUTH_SESSION_REQUIRED',
@@ -142,6 +202,7 @@ export function usePromotionCommand() {
       ].includes(authError.code ?? '')
       if (getServerErrorStatus(error) === 403 && revoked) access.deny()
       if (operation.current === current && !current.signal.aborted) {
+        onFailure?.(authError)
         handleServerError(authError)
       }
       return false
@@ -154,5 +215,5 @@ export function usePromotionCommand() {
       }
     }
   }
-  return { submit, busy, verification }
+  return { submit, busy, verification, cancel }
 }

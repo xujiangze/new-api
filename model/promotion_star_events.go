@@ -120,6 +120,24 @@ func RecordPromotionStarEvent(tx *gorm.DB, input PromotionStarEventInput) (*Prom
 			inviterID, originalID = original.PromoterUserID, original.ID
 		}
 		now := time.Now().UnixMilli()
+		var autoReviewPolicyVersion int64
+		// Serialize both first-policy creation and subsequent changes with the
+		// event's creation boundary. A later enable never enrolls this event.
+		var promoter User
+		err = lockForUpdate(tx).Select("id").First(&promoter, inviterID).Error
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		if err == nil {
+			var policy PromotionStarAutoPolicy
+			err := lockForUpdate(tx).Where("user_id = ?", inviterID).First(&policy).Error
+			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+				return err
+			}
+			if err == nil && policy.Enabled {
+				autoReviewPolicyVersion = policy.Version
+			}
+		}
 		event := PromotionStarEvent{
 			KeyHash: promotionStarKeyHash(input.EventKey), EventKey: input.EventKey,
 			Kind: input.Kind, Source: input.Source, UserID: input.UserID, PromoterUserID: inviterID,
@@ -127,6 +145,7 @@ func RecordPromotionStarEvent(tx *gorm.DB, input PromotionStarEventInput) (*Prom
 			State: PromotionStarEventProvisional, Quota: input.Quota, CommissionQuota: "0",
 			RefundedQuota: "0", ReversedCommissionQuota: "0", ReservationQuota: "0", SettledAtMS: input.SettledAtMS,
 			InternalEvidence: input.InternalEvidence, CreatedAtMS: now, UpdatedAtMS: now,
+			AutoReviewPolicyVersion: autoReviewPolicyVersion,
 		}
 		created := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&event)
 		if created.Error != nil {

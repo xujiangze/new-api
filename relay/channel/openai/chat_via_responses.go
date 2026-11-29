@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -175,6 +177,9 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 	}
 
 	defer service.CloseResponseBodyGracefully(resp)
+	defer helper.StartCancelledUsage(c, info, resp)()
+	trackCancel := helper.TracksCancelledUsage(c)
+	var inputReported, outputReported, cacheReported bool
 
 	responseId := helper.GetResponseID(c)
 	createAt := time.Now().Unix()
@@ -196,10 +201,13 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		info.ClaudeConvertInfo = &relaycommon.ClaudeConvertInfo{LastMessagesType: relaycommon.LastMessageTypeNone}
 	}
 
-	// writeFailed stops the stream after a failed client write. When the client
-	// went away the upstream already produced output, so the request settles
-	// normally instead of failing; any other write error stays a server error.
+	// writeFailed stops the stream after a failed client write. When tracking
+	// cancelled usage, a gone client skips downstream writes while draining
+	// upstream for final usage; otherwise a gone client settles immediately.
 	writeFailed := func(err error) bool {
+		if helper.StreamClientGone(c) {
+			return true
+		}
 		if c.Request.Context().Err() != nil {
 			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, err)
 			return false
@@ -209,7 +217,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 	}
 
 	sendGeminiResponse := func(geminiResponse *dto.GeminiChatResponse) bool {
-		if geminiResponse == nil {
+		if geminiResponse == nil || helper.StreamClientGone(c) {
 			return true
 		}
 		geminiResponseStr, err := common.Marshal(geminiResponse)
@@ -217,12 +225,22 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			streamErr = types.NewOpenAIError(err, types.ErrorCodeJsonMarshalFailed, http.StatusInternalServerError)
 			return false
 		}
-		c.Render(-1, common.CustomEvent{Data: "data: " + string(geminiResponseStr)})
-		_ = helper.FlushWriter(c)
+		if err := helper.StringData(c, string(geminiResponseStr)); err != nil {
+			return writeFailed(err)
+		}
+		for _, candidate := range geminiResponse.Candidates {
+			if candidate.FinishReason != nil && *candidate.FinishReason != "" && *candidate.FinishReason != "FINISH_REASON_UNSPECIFIED" {
+				helper.MarkStreamTerminalDelivered(c)
+				break
+			}
+		}
 		return true
 	}
 
 	sendStreamResult := func(result relayconvert.ResponseResult) bool {
+		if helper.StreamClientGone(c) {
+			return true
+		}
 		switch value := result.Value.(type) {
 		case dto.ChatCompletionsStreamResponse:
 			if len(value.Choices) == 0 && value.Usage == nil {
@@ -244,6 +262,9 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			if err := helper.ClaudeData(c, value); err != nil {
 				return writeFailed(err)
 			}
+			if value.Type == "message_stop" {
+				helper.MarkStreamTerminalDelivered(c)
+			}
 			return true
 		case *dto.ClaudeResponse:
 			if value == nil {
@@ -251,6 +272,9 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			}
 			if err := helper.ClaudeData(c, *value); err != nil {
 				return writeFailed(err)
+			}
+			if value.Type == "message_stop" {
+				helper.MarkStreamTerminalDelivered(c)
 			}
 			return true
 		case dto.GeminiChatResponse:
@@ -279,6 +303,18 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		if streamResp.Response != nil {
 			info.ObserveResponseModel(streamResp.Response.Model)
 		}
+		service.ObserveResponsesOutcome(info, &streamResp)
+		completed := (streamResp.Type == "response.completed" || streamResp.Type == "response.done") &&
+			streamResp.Response != nil && info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeCompleted)
+		terminal := completed || streamResp.Type == "response.done" && streamResp.Response != nil && info.StreamStatus.ResponseOutcome() != "" ||
+			slices.Contains([]string{"response.failed", "response.incomplete", "response.cancelled", "response.canceled", "error", "response.error"}, streamResp.Type)
+		if trackCancel && terminal {
+			wireUsage := ojson.Get(data, "response.usage")
+			inputReported = inputReported || helper.ReportedTokenCount(wireUsage.Get("input_tokens"))
+			outputReported = outputReported || helper.ReportedTokenCount(wireUsage.Get("output_tokens"))
+			cacheReported = cacheReported || helper.ReportedTokenCount(wireUsage.Get("input_tokens_details.cached_tokens"))
+		}
+
 		if streamResp.Type == "response.error" || streamResp.Type == "response.failed" {
 			upstreamFailed = true
 			if streamResp.Response != nil {
@@ -300,16 +336,42 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			stopStream(sr, streamErr)
 			return
 		}
-		for _, result := range results {
-			if !sendStreamResult(result) {
-				stopStream(sr, streamErr)
-				return
+		if !helper.StreamClientGone(c) {
+			for _, result := range results {
+				if !sendStreamResult(result) {
+					stopStream(sr, streamErr)
+					return
+				}
 			}
+		}
+		if completed || terminal && helper.StreamClientGone(c) {
+			sr.Done()
 		}
 	})
 
+	info.StreamStatus.RequireTerminal()
+	if trackCancel && helper.CancelledBeforeFirstFrame(c, info) {
+		return nil, helper.NewClientCancelledError(c)
+	}
+
 	if streamErr != nil {
 		if !upstreamFailed || state.UsageText() == "" {
+			if helper.StreamClientGone(c) {
+				usage := relayconvert.UsageFromResponsesUsage(failedUsage)
+				if usage == nil || usage.TotalTokens == 0 {
+					usage = state.Usage()
+				}
+				if (usage == nil || usage.TotalTokens == 0) && (state.UsageText() != "" || !upstreamFailed) {
+					usage = service.ResponseText2Usage(c, state.UsageText(), info.UpstreamModelName, info.GetEstimatePromptTokens())
+				} else if usage == nil {
+					usage = &dto.Usage{}
+				}
+				if trackCancel {
+					info.StreamStatus.UsageEstimated = !inputReported || !outputReported
+					info.StreamStatus.CacheUsageKnown = cacheReported || usage.PromptTokensDetails.CachedTokens > 0
+				}
+				return usage, nil
+			}
 			return nil, streamErr
 		}
 		// The upstream failed after output reached the client: bill the
@@ -336,14 +398,26 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 			if usage.BillingUsage != nil {
 				usage.BillingUsage = dto.CloneBillingUsageWithEstimatedCompletion(usage.BillingUsage, usage.CompletionTokens)
+				usage.BillingUsage.Estimated = true
+				if snapshot := usage.BillingUsage.OpenAIUsage; snapshot != nil {
+					snapshot.PromptTokens, snapshot.InputTokens = usage.PromptTokens, usage.PromptTokens
+					snapshot.CompletionTokens, snapshot.OutputTokens = usage.CompletionTokens, usage.CompletionTokens
+					snapshot.TotalTokens = usage.TotalTokens
+				}
 			}
 		}
+		if trackCancel {
+			info.StreamStatus.UsageEstimated = !inputReported || !outputReported
+			info.StreamStatus.CacheUsageKnown = cacheReported || usage.PromptTokensDetails.CachedTokens > 0
+		}
 		logger.LogError(c, common.LogText("responses stream failed after output was delivered, billing the delivered output: %s", streamErr.Error()))
-		streamErr.SetMessage(common.MessageWithRequestId(streamErr.Error(), c.GetString(common.RequestIdKey)))
-		if info.RelayFormat == types.RelayFormatClaude {
-			c.JSON(streamErr.StatusCode, gin.H{"type": "error", "error": streamErr.ToClaudeError(common.UpstreamAddresses(c)...)})
-		} else {
-			c.JSON(streamErr.StatusCode, gin.H{"error": streamErr.ToOpenAIError(common.UpstreamAddresses(c)...)})
+		if !helper.StreamClientGone(c) {
+			streamErr.SetMessage(common.MessageWithRequestId(streamErr.Error(), c.GetString(common.RequestIdKey)))
+			if info.RelayFormat == types.RelayFormatClaude {
+				c.JSON(streamErr.StatusCode, gin.H{"type": "error", "error": streamErr.ToClaudeError(common.UpstreamAddresses(c)...)})
+			} else {
+				c.JSON(streamErr.StatusCode, gin.H{"error": streamErr.ToOpenAIError(common.UpstreamAddresses(c)...)})
+			}
 		}
 		return usage, nil
 	}
@@ -352,8 +426,29 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 	if usage == nil || usage.TotalTokens == 0 {
 		usage = service.ResponseText2Usage(c, state.UsageText(), info.UpstreamModelName, info.GetEstimatePromptTokens())
 		state.SetUsage(usage)
+	} else if helper.StreamClientGone(c) && (!inputReported || !outputReported) {
+		estimate := service.ResponseText2Usage(c, state.UsageText(), info.UpstreamModelName, info.GetEstimatePromptTokens())
+		if !inputReported && usage.PromptTokens == 0 {
+			usage.PromptTokens = estimate.PromptTokens
+		}
+		if !outputReported && usage.CompletionTokens == 0 {
+			usage.CompletionTokens = estimate.CompletionTokens
+		}
+		usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+		if usage.BillingUsage != nil {
+			usage.BillingUsage = dto.CloneBillingUsageWithEstimatedCompletion(usage.BillingUsage, usage.CompletionTokens)
+			if snapshot := usage.BillingUsage.OpenAIUsage; snapshot != nil {
+				snapshot.PromptTokens, snapshot.InputTokens = usage.PromptTokens, usage.PromptTokens
+				snapshot.CompletionTokens, snapshot.OutputTokens = usage.CompletionTokens, usage.CompletionTokens
+				snapshot.TotalTokens = usage.TotalTokens
+			}
+		}
 	}
-	if info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone {
+	if trackCancel {
+		info.StreamStatus.UsageEstimated = !inputReported || !outputReported
+		info.StreamStatus.CacheUsageKnown = cacheReported || usage.PromptTokensDetails.CachedTokens > 0
+	}
+	if helper.StreamClientGone(c) || info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone {
 		return usage, nil
 	}
 
@@ -364,6 +459,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
 	}
+	sentGeminiFinal := false
 	for _, result := range finalResults {
 		if !sendStreamResult(result) {
 			if streamErr != nil {
@@ -371,6 +467,13 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			}
 			return usage, nil
 		}
+		if info.RelayFormat == types.RelayFormatGemini {
+			sentGeminiFinal = true
+		}
+	}
+	if info.RelayFormat == types.RelayFormatGemini && sentGeminiFinal && !helper.StreamClientGone(c) &&
+		(info.StreamStatus == nil || info.StreamStatus.IsNormalEnd() || info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeCompleted)) {
+		helper.MarkStreamTerminalDelivered(c)
 	}
 	if info.RelayFormat == types.RelayFormatOpenAI && info.ShouldIncludeUsage && usage != nil {
 		if err := helper.ObjectData(c, helper.GenerateFinalUsageResponse(responseId, createAt, info.UpstreamModelName, *usage)); err != nil {
@@ -383,7 +486,10 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 	}
 
 	if info.RelayFormat == types.RelayFormatOpenAI {
-		helper.Done(c)
+		if err := helper.StringData(c, "[DONE]"); err == nil && info.StreamStatus != nil &&
+			(info.StreamStatus.IsNormalEnd() || info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeCompleted)) {
+			helper.MarkStreamTerminalDelivered(c)
+		}
 	}
 	return usage, nil
 }

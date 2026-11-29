@@ -107,6 +107,7 @@ type streamResponseWriter struct {
 	writeDeadline     time.Time
 	cancelledAt       time.Time
 	localWriteTimeout atomic.Bool
+	cancelEarlyStop   atomic.Bool
 	writeTimedOut     chan struct{}
 	confirmedFlush    bool
 	terminalDelivered bool
@@ -161,6 +162,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 	client := c.Request.Context()
 	var cancelAdmission chan struct{}
 	var cancelDeadline time.Time
+	var receivedDataFrame atomic.Bool
 	if tracksCancelledUsage {
 		cancelAdmission = make(chan struct{})
 	}
@@ -363,6 +365,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 				continue
 			}
 			if data != "[DONE]" {
+				receivedDataFrame.Store(true)
 				info.SetFirstResponseTime()
 				info.ReceivedResponseCount++
 
@@ -400,7 +403,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 	case <-stopChan:
 		// EndReason already set by the goroutine that triggered stopChan.
 	case <-client.Done():
-		if !tracksCancelledUsage || client.Err() != context.Canceled || constant.RelayCancelUsageTimeout == 0 {
+		if !tracksCancelledUsage || client.Err() != context.Canceled {
 			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, client.Err())
 			break
 		}
@@ -410,24 +413,28 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonTimeout, nil)
 			break
 		}
-		select {
-		case cancelledUsageSlots <- struct{}{}:
-			defer func() { <-cancelledUsageSlots }()
-			cancelDeadline = cancelledAt.Add(time.Duration(constant.RelayCancelUsageTimeout) * time.Second)
-			close(cancelAdmission)
-			timer := time.NewTimer(time.Until(cancelDeadline))
-			defer timer.Stop()
-			select {
-			case <-timer.C:
-				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonTimeout, nil)
-			case <-ticker.C:
-				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonTimeout, nil)
-			case <-writer.writeTimedOut:
-				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonTimeout, nil)
-			case <-stopChan:
-			}
-		default:
+		if !receivedDataFrame.Load() || writer.cancelEarlyStop.Load() || constant.RelayCancelUsageTimeout == 0 {
 			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, client.Err())
+			break
+		}
+		releaseSlot, ok := cancelledUsageSlots.tryAcquire(cancelUsageUserID(c, info))
+		if !ok {
+			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, client.Err())
+			break
+		}
+		defer releaseSlot()
+		cancelDeadline = cancelledAt.Add(time.Duration(constant.RelayCancelUsageTimeout) * time.Second)
+		close(cancelAdmission)
+		timer := time.NewTimer(time.Until(cancelDeadline))
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonTimeout, nil)
+		case <-ticker.C:
+			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonTimeout, nil)
+		case <-writer.writeTimedOut:
+			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonTimeout, nil)
+		case <-stopChan:
 		}
 	}
 

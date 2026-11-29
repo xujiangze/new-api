@@ -802,19 +802,141 @@ func TestCancelledUsageInterruptsBlockedWriterAndDropsDownstreamTail(t *testing.
 
 func TestCancelledUsageDoesNotWaitForASlot(t *testing.T) {
 	previousTimeout, previousStreaming := constant.RelayCancelUsageTimeout, constant.StreamingTimeout
+	previousMax, previousUserMax := constant.RelayCancelUsageMaxConcurrency, constant.RelayCancelUsageUserMaxConcurrency
 	constant.RelayCancelUsageTimeout, constant.StreamingTimeout = 15, 3
+	constant.RelayCancelUsageMaxConcurrency, constant.RelayCancelUsageUserMaxConcurrency = 2, 1
+	t.Cleanup(func() {
+		constant.RelayCancelUsageTimeout, constant.StreamingTimeout = previousTimeout, previousStreaming
+		constant.RelayCancelUsageMaxConcurrency, constant.RelayCancelUsageUserMaxConcurrency = previousMax, previousUserMax
+	})
+
+	t.Run("global cap full", func(t *testing.T) {
+		r1, ok := cancelledUsageSlots.tryAcquire(101)
+		require.True(t, ok)
+		defer r1()
+		r2, ok := cancelledUsageSlots.tryAcquire(102)
+		require.True(t, ok)
+		defer r2()
+
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		client, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil).WithContext(client)
+		info := &relaycommon.RelayInfo{UserId: 103, IsStream: true, CancelUsageEligible: true, DisablePing: true}
+		body, upstream := io.Pipe()
+		defer upstream.Close()
+		resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: body}
+		gotFirst := make(chan struct{})
+		finished := make(chan struct{})
+		go func() {
+			defer close(finished)
+			defer StartCancelledUsage(c, info, resp)()
+			StreamScannerHandler(c, resp, info, func(string, *StreamResult) {
+				select {
+				case <-gotFirst:
+				default:
+					close(gotFirst)
+				}
+			})
+		}()
+		_, err := io.WriteString(upstream, "data: first\n\n")
+		require.NoError(t, err)
+		<-gotFirst
+		cancel()
+		select {
+		case <-finished:
+		case <-time.After(time.Second):
+			t.Fatal("cancelled stream waited for a global admission slot")
+		}
+		assert.True(t, info.StreamStatus.ClientCancelled)
+		assert.Equal(t, relaycommon.StreamEndReasonClientGone, info.StreamStatus.EndReason)
+		_, err = io.WriteString(upstream, "data: late\n\n")
+		assert.ErrorIs(t, err, io.ErrClosedPipe)
+	})
+
+	t.Run("per-user cap isolates users", func(t *testing.T) {
+		r1, ok := cancelledUsageSlots.tryAcquire(201)
+		require.True(t, ok)
+		defer r1()
+
+		// Same user (201) exceeds per-user cap=1 and must fall back immediately.
+		c1, _ := gin.CreateTestContext(httptest.NewRecorder())
+		client1, cancel1 := context.WithCancel(context.Background())
+		defer cancel1()
+		c1.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil).WithContext(client1)
+		info1 := &relaycommon.RelayInfo{UserId: 201, IsStream: true, CancelUsageEligible: true, DisablePing: true}
+		body1, upstream1 := io.Pipe()
+		defer upstream1.Close()
+		resp1 := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: body1}
+		gotFirst1 := make(chan struct{})
+		finished1 := make(chan struct{})
+		go func() {
+			defer close(finished1)
+			defer StartCancelledUsage(c1, info1, resp1)()
+			StreamScannerHandler(c1, resp1, info1, func(string, *StreamResult) {
+				select {
+				case <-gotFirst1:
+				default:
+					close(gotFirst1)
+				}
+			})
+		}()
+		_, err := io.WriteString(upstream1, "data: first\n\n")
+		require.NoError(t, err)
+		<-gotFirst1
+		cancel1()
+		select {
+		case <-finished1:
+		case <-time.After(time.Second):
+			t.Fatal("same-user cancelled stream waited for a per-user slot")
+		}
+		assert.Equal(t, relaycommon.StreamEndReasonClientGone, info1.StreamStatus.EndReason)
+
+		// Another user (202) still acquires the remaining global slot and drains.
+		c2, _ := gin.CreateTestContext(httptest.NewRecorder())
+		client2, cancel2 := context.WithCancel(context.Background())
+		defer cancel2()
+		c2.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil).WithContext(client2)
+		info2 := &relaycommon.RelayInfo{UserId: 202, IsStream: true, CancelUsageEligible: true, DisablePing: true}
+		body2, upstream2 := io.Pipe()
+		defer upstream2.Close()
+		resp2 := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: body2}
+		seen2 := make(chan string, 4)
+		finished2 := make(chan struct{})
+		go func() {
+			defer close(finished2)
+			defer StartCancelledUsage(c2, info2, resp2)()
+			StreamScannerHandler(c2, resp2, info2, func(data string, _ *StreamResult) {
+				seen2 <- data
+			})
+		}()
+		_, err = io.WriteString(upstream2, "data: first\n\n")
+		require.NoError(t, err)
+		assert.Equal(t, "first", <-seen2)
+		cancel2()
+		_, err = io.WriteString(upstream2, "data: tail\n\ndata: [DONE]\n\n")
+		require.NoError(t, err)
+		select {
+		case <-finished2:
+		case <-time.After(time.Second):
+			t.Fatal("other user's stream did not drain to completion")
+		}
+		assert.Equal(t, "tail", <-seen2)
+		assert.True(t, info2.StreamStatus.ClientCancelled)
+	})
+}
+
+func TestCancelledUsageAbortsImmediatelyBeforeFirstDataFrame(t *testing.T) {
+	previousTimeout, previousStreaming := constant.RelayCancelUsageTimeout, constant.StreamingTimeout
+	constant.RelayCancelUsageTimeout, constant.StreamingTimeout = 30, 5
 	t.Cleanup(func() {
 		constant.RelayCancelUsageTimeout, constant.StreamingTimeout = previousTimeout, previousStreaming
 	})
-	for range cap(cancelledUsageSlots) {
-		cancelledUsageSlots <- struct{}{}
-		defer func() { <-cancelledUsageSlots }()
-	}
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	client, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil).WithContext(client)
-	info := &relaycommon.RelayInfo{IsStream: true, CancelUsageEligible: true, DisablePing: true}
+	info := &relaycommon.RelayInfo{UserId: 301, IsStream: true, CancelUsageEligible: true, DisablePing: true}
 	body, upstream := io.Pipe()
 	defer upstream.Close()
 	resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: body}
@@ -822,16 +944,66 @@ func TestCancelledUsageDoesNotWaitForASlot(t *testing.T) {
 	go func() {
 		defer close(finished)
 		defer StartCancelledUsage(c, info, resp)()
-		StreamScannerHandler(c, resp, info, func(string, *StreamResult) {})
+		StreamScannerHandler(c, resp, info, func(string, *StreamResult) {
+			t.Error("unexpected data callback before first frame")
+		})
 	}()
+	// SSE comment keepalive does not count as a valid data frame.
+	_, err := io.WriteString(upstream, ": keep-alive\n\n")
+	require.NoError(t, err)
 	cancel()
 	select {
 	case <-finished:
 	case <-time.After(time.Second):
-		t.Fatal("cancelled stream waited for an admission slot")
+		t.Fatal("stream cancelled before first data frame did not abort immediately")
 	}
+	assert.Zero(t, info.ReceivedResponseCount)
+	assert.True(t, CancelledBeforeFirstFrame(c, info))
+	assert.Equal(t, relaycommon.StreamEndReasonClientGone, info.StreamStatus.EndReason)
+	_, err = io.WriteString(upstream, "data: late\n\n")
+	assert.ErrorIs(t, err, io.ErrClosedPipe)
+}
+
+func TestCancelledUsageEarlyStopClosesUpstreamImmediately(t *testing.T) {
+	previousTimeout, previousStreaming := constant.RelayCancelUsageTimeout, constant.StreamingTimeout
+	constant.RelayCancelUsageTimeout, constant.StreamingTimeout = 30, 5
+	t.Cleanup(func() {
+		constant.RelayCancelUsageTimeout, constant.StreamingTimeout = previousTimeout, previousStreaming
+	})
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	client, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil).WithContext(client)
+	info := &relaycommon.RelayInfo{UserId: 302, IsStream: true, CancelUsageEligible: true, DisablePing: true}
+	body, upstream := io.Pipe()
+	defer upstream.Close()
+	resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: body}
+	marked := make(chan struct{})
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		defer StartCancelledUsage(c, info, resp)()
+		StreamScannerHandler(c, resp, info, func(string, *StreamResult) {
+			MarkStreamCancelEarlyStop(c)
+			select {
+			case <-marked:
+			default:
+				close(marked)
+			}
+		})
+	}()
+	_, err := io.WriteString(upstream, "data: {\"type\":\"message_start\"}\n\n")
+	require.NoError(t, err)
+	<-marked
+	cancel()
+	select {
+	case <-finished:
+	case <-time.After(time.Second):
+		t.Fatal("early-stop stream waited instead of closing upstream immediately")
+	}
+	assert.Equal(t, 1, info.ReceivedResponseCount)
 	assert.True(t, info.StreamStatus.ClientCancelled)
 	assert.Equal(t, relaycommon.StreamEndReasonClientGone, info.StreamStatus.EndReason)
-	_, err := io.WriteString(upstream, "data: late\n\n")
+	_, err = io.WriteString(upstream, "data: more\n\n")
 	assert.ErrorIs(t, err, io.ErrClosedPipe)
 }

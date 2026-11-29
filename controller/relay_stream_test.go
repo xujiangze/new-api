@@ -332,11 +332,33 @@ func TestRelayCancelUsageTimeoutConfiguration(t *testing.T) {
 		value string
 		want  int
 	}{
-		{"", 15}, {"0", 0}, {"60", 60}, {"61", 15}, {"-1", 15}, {"invalid", 15},
+		{"", 300}, {"0", 0}, {"60", 60}, {"1800", 1800}, {"1801", 300}, {"-1", 300}, {"invalid", 300},
 	} {
-		t.Run(tc.value, func(t *testing.T) {
+		t.Run("timeout/"+tc.value, func(t *testing.T) {
 			t.Setenv("RELAY_CANCEL_USAGE_TIMEOUT", tc.value)
 			assert.Equal(t, tc.want, common.RelayCancelUsageTimeoutFromEnv())
+		})
+	}
+	for _, tc := range []struct {
+		value string
+		want  int
+	}{
+		{"", 128}, {"1", 1}, {"4096", 4096}, {"0", 128}, {"4097", 128}, {"-1", 128}, {"invalid", 128},
+	} {
+		t.Run("max_concurrency/"+tc.value, func(t *testing.T) {
+			t.Setenv("RELAY_CANCEL_USAGE_MAX_CONCURRENCY", tc.value)
+			assert.Equal(t, tc.want, common.RelayCancelUsageMaxConcurrencyFromEnv())
+		})
+	}
+	for _, tc := range []struct {
+		value string
+		want  int
+	}{
+		{"", 8}, {"0", 0}, {"128", 128}, {"129", 8}, {"-1", 8}, {"invalid", 8},
+	} {
+		t.Run("user_max_concurrency/"+tc.value, func(t *testing.T) {
+			t.Setenv("RELAY_CANCEL_USAGE_USER_MAX_CONCURRENCY", tc.value)
+			assert.Equal(t, tc.want, common.RelayCancelUsageUserMaxConcurrencyFromEnv())
 		})
 	}
 }
@@ -344,7 +366,7 @@ func TestRelayCancelUsageTimeoutConfiguration(t *testing.T) {
 func TestTextStreamCancellationBilling(t *testing.T) {
 	const (
 		modelName    = "gpt-cancel-billing-test"
-		initialQuota = 100_000
+		initialQuota = 10_000_000
 		// 1024 uncached at $4/M, 3072 cached at $1/M, 73 output at $8/M.
 		actualQuota = 3876
 	)
@@ -390,38 +412,88 @@ func TestTextStreamCancellationBilling(t *testing.T) {
 	require.NoError(t, db.Create(&selected).Error)
 
 	chatRequest := `{"model":"` + modelName + `","messages":[{"role":"user","content":"hello"}],"stream":true}`
+	chatLargeRequest := `{"model":"` + modelName + `","messages":[{"role":"user","content":"` + strings.Repeat("hello world ", 100_000) + `"}],"stream":true}`
+	chatExtraBodyRequest := `{"model":"` + modelName + `","extra_body":{"enable_thinking":true},"messages":[{"role":"user","content":"hello"}],"stream":true}`
 	chatStart := `{"id":"chat-test","model":"` + modelName + `","choices":[{"index":0,"delta":{"role":"assistant"}}]}`
+	chatTextDelta := `{"id":"chat-test","model":"` + modelName + `","choices":[{"index":0,"delta":{"content":"hello world"}}]}`
 	chatTail := `{"id":"chat-test","model":"` + modelName + `","choices":[],"usage":{"prompt_tokens":4096,"completion_tokens":73,"total_tokens":4169,"prompt_tokens_details":{"cached_tokens":3072}}}`
+	xaiNoTotalTail := `{"id":"chat-test","model":"` + modelName + `","choices":[],"usage":{"prompt_tokens":4096,"completion_tokens":73,"prompt_tokens_details":{"cached_tokens":3072}}}`
 	responsesRequest := `{"model":"` + modelName + `","input":"hello","stream":true}`
+	responsesPrevIDRequest := `{"model":"` + modelName + `","previous_response_id":"resp_prev","input":"hello","stream":true}`
 	responsesStart := `{"type":"response.created","response":{"id":"resp_1","model":"` + modelName + `","status":"in_progress"}}`
+	claudeRequest := `{"model":"` + modelName + `","max_tokens":128,"messages":[{"role":"user","content":"hello"}],"stream":true}`
+	claudeStartWithCache := `{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"` + modelName + `","content":[],"usage":{"input_tokens":1024,"cache_read_input_tokens":3072,"output_tokens":0}}}`
+	claudeStartWithoutCache := `{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"` + modelName + `","content":[],"usage":{"input_tokens":1024,"output_tokens":0}}}`
+	claudeTextDelta := `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello world"}}`
+	claudeDeltaTail := `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"cache_read_input_tokens":3072,"output_tokens":73}}`
+	geminiStart := `{"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"hello"}]}}]}`
+	geminiTailSingle := `{"candidates":[{"index":0,"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":4096,"candidatesTokenCount":73,"totalTokenCount":4169,"cachedContentTokenCount":3072}}`
 
 	for _, tc := range []struct {
-		name, path, request                                                            string
-		format                                                                         types.RelayFormat
-		channelType                                                                    int
-		start, tail                                                                    []string
-		wantInput, wantOutput, wantCache, wantQuota                                    int
-		complete, estimated, cacheUnknown, noTail, preCancel, beforeHeaders, connected bool
-		timeout                                                                        int
+		name, path, request                                                                              string
+		format                                                                                           types.RelayFormat
+		channelType                                                                                      int
+		start, tail                                                                                      []string
+		wantInput, wantOutput, wantCache, wantQuota                                                      int
+		complete, estimated, cacheUnknown, noTail, preCancel, beforeHeaders, beforeFirstFrame, connected bool
+		estimateOutputOnly, expectEstimatedOutput                                                        bool
+		timeout                                                                                          int
 	}{
 		{name: "chat", path: "/v1/chat/completions", request: chatRequest, format: types.RelayFormatOpenAI, channelType: constant.ChannelTypeOpenAI,
 			start: []string{chatStart, chatStart}, tail: []string{chatTail, "[DONE]"}, wantInput: 4096, wantOutput: 73, wantCache: 3072, wantQuota: actualQuota, timeout: 15},
+		{name: "chat_large_body_over_1mib", path: "/v1/chat/completions", request: chatLargeRequest, format: types.RelayFormatOpenAI, channelType: constant.ChannelTypeOpenAI,
+			start: []string{chatStart, chatStart}, tail: []string{chatTail, "[DONE]"}, wantInput: 4096, wantOutput: 73, wantCache: 3072, wantQuota: actualQuota, timeout: 15},
+		{name: "chat_with_text_extra_body", path: "/v1/chat/completions", request: chatExtraBodyRequest, format: types.RelayFormatOpenAI, channelType: constant.ChannelTypeOpenAI,
+			start: []string{chatStart, chatStart}, tail: []string{chatTail, "[DONE]"}, wantInput: 4096, wantOutput: 73, wantCache: 3072, wantQuota: actualQuota, timeout: 15},
+		{name: "xai_chat", path: "/v1/chat/completions", request: chatRequest, format: types.RelayFormatOpenAI, channelType: constant.ChannelTypeXai,
+			start: []string{chatStart}, tail: []string{chatTail, "[DONE]"}, wantInput: 4096, wantOutput: 73, wantCache: 3072, wantQuota: actualQuota, timeout: 15},
+		{name: "xai_chat_missing_total_tokens_non_negative", path: "/v1/chat/completions", request: chatRequest, format: types.RelayFormatOpenAI, channelType: constant.ChannelTypeXai,
+			start: []string{chatStart}, tail: []string{xaiNoTotalTail, "[DONE]"}, wantInput: 4096, wantOutput: 73, wantCache: 3072, wantQuota: actualQuota, timeout: 15},
 		{name: "responses", path: "/v1/responses", request: responsesRequest, format: types.RelayFormatOpenAIResponses, channelType: constant.ChannelTypeOpenAI,
 			start: []string{responsesStart}, tail: []string{`{"type":"response.completed","response":{"id":"resp_1","status":"completed","usage":{"input_tokens":4096,"output_tokens":73,"total_tokens":4169,"input_tokens_details":{"cached_tokens":3072}}}}`},
 			wantInput: 4096, wantOutput: 73, wantCache: 3072, wantQuota: actualQuota, complete: true, timeout: 60},
-		{name: "claude", path: "/v1/messages", request: `{"model":"` + modelName + `","max_tokens":128,"messages":[{"role":"user","content":"hello"}],"stream":true}`, format: types.RelayFormatClaude, channelType: constant.ChannelTypeAnthropic,
-			start:     []string{`{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"` + modelName + `","content":[],"usage":{"input_tokens":1024,"cache_read_input_tokens":3072,"output_tokens":0}}}`},
-			tail:      []string{`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":73}}`, `{"type":"message_stop"}`},
+		{name: "responses_with_previous_response_id", path: "/v1/responses", request: responsesPrevIDRequest, format: types.RelayFormatOpenAIResponses, channelType: constant.ChannelTypeOpenAI,
+			start: []string{responsesStart}, tail: []string{`{"type":"response.completed","response":{"id":"resp_1","status":"completed","usage":{"input_tokens":4096,"output_tokens":73,"total_tokens":4169,"input_tokens_details":{"cached_tokens":3072}}}}`},
+			wantInput: 4096, wantOutput: 73, wantCache: 3072, wantQuota: actualQuota, complete: true, timeout: 60},
+		{name: "claude_early_stop_with_cache_in_message_start", path: "/v1/messages", request: claudeRequest, format: types.RelayFormatClaude, channelType: constant.ChannelTypeAnthropic,
+			start: []string{claudeStartWithCache, claudeTextDelta}, noTail: true,
+			wantInput: 1024, wantCache: 3072, estimated: true, estimateOutputOnly: true, timeout: 15},
+		{name: "claude_drains_without_cache_in_message_start", path: "/v1/messages", request: claudeRequest, format: types.RelayFormatClaude, channelType: constant.ChannelTypeAnthropic,
+			start: []string{claudeStartWithoutCache}, tail: []string{claudeDeltaTail, `{"type":"message_stop"}`},
 			wantInput: 1024, wantOutput: 73, wantCache: 3072, wantQuota: actualQuota, complete: true, timeout: 15},
+		{name: "cross_format_claude_to_openai", path: "/v1/messages", request: claudeRequest, format: types.RelayFormatClaude, channelType: constant.ChannelTypeOpenAI,
+			start: []string{chatStart, chatStart}, tail: []string{chatTail, "[DONE]"},
+			wantInput: 4096, wantOutput: 73, wantCache: 3072, wantQuota: actualQuota, timeout: 15},
+		{name: "cross_format_claude_to_openai_fallback_estimates_output", path: "/v1/messages", request: claudeRequest, format: types.RelayFormatClaude, channelType: constant.ChannelTypeOpenAI,
+			start: []string{chatStart, chatTextDelta, chatStart}, noTail: true,
+			estimated: true, cacheUnknown: true, expectEstimatedOutput: true, timeout: 0},
+		{name: "cross_format_openai_to_claude_early_stop", path: "/v1/chat/completions", request: chatRequest, format: types.RelayFormatOpenAI, channelType: constant.ChannelTypeAnthropic,
+			start: []string{claudeStartWithCache, claudeTextDelta}, noTail: true,
+			wantInput: 1024, wantCache: 3072, estimated: true, estimateOutputOnly: true, timeout: 15},
+		{name: "cross_format_openai_to_gemini", path: "/v1/chat/completions", request: chatRequest, format: types.RelayFormatOpenAI, channelType: constant.ChannelTypeGemini,
+			start: []string{geminiStart}, tail: []string{geminiTailSingle},
+			wantInput: 4096, wantOutput: 73, wantCache: 3072, wantQuota: actualQuota, complete: true, timeout: 15},
+		{name: "cross_format_responses_to_claude_early_stop", path: "/v1/responses", request: responsesRequest, format: types.RelayFormatOpenAIResponses, channelType: constant.ChannelTypeAnthropic,
+			start: []string{claudeStartWithCache, claudeTextDelta}, noTail: true,
+			wantInput: 1024, wantCache: 3072, estimated: true, estimateOutputOnly: true, timeout: 15},
+		{name: "cross_format_responses_to_claude_drains", path: "/v1/responses", request: responsesRequest, format: types.RelayFormatOpenAIResponses, channelType: constant.ChannelTypeAnthropic,
+			start: []string{claudeStartWithoutCache}, tail: []string{claudeDeltaTail, `{"type":"message_stop"}`},
+			wantInput: 1024, wantOutput: 73, wantCache: 3072, wantQuota: actualQuota, complete: true, timeout: 15},
+		{name: "cross_format_responses_to_claude_error_during_drain", path: "/v1/responses", request: responsesRequest, format: types.RelayFormatOpenAIResponses, channelType: constant.ChannelTypeAnthropic,
+			start: []string{claudeStartWithoutCache, claudeTextDelta}, tail: []string{`{"type":"error","error":{"type":"overloaded_error","message":"overloaded"}}`},
+			wantInput: 1024, estimated: true, cacheUnknown: true, expectEstimatedOutput: true, timeout: 15},
+		{name: "cross_format_responses_to_gemini", path: "/v1/responses", request: responsesRequest, format: types.RelayFormatOpenAIResponses, channelType: constant.ChannelTypeGemini,
+			start: []string{geminiStart}, tail: []string{geminiTailSingle},
+			wantInput: 4096, wantOutput: 73, wantCache: 3072, wantQuota: actualQuota, complete: true, timeout: 15},
 		{name: "gemini", path: "/v1beta/models/" + modelName + ":streamGenerateContent", request: `{"generationConfig":{"candidateCount":2},"contents":[{"role":"user","parts":[{"text":"hello"}]}]}`, format: types.RelayFormatGemini, channelType: constant.ChannelTypeGemini,
-			start: []string{`{"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"hello"}]}}]}`},
+			start: []string{geminiStart},
 			tail: []string{
 				`{"candidates":[{"index":0,"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":4096,"candidatesTokenCount":20,"totalTokenCount":4116,"cachedContentTokenCount":3072}}`,
 				`{"candidates":[{"index":1,"finishReason":"STOP"}]}`,
 				`{"usageMetadata":{"promptTokenCount":4096,"candidatesTokenCount":73,"totalTokenCount":4169,"cachedContentTokenCount":3072}}`,
 			}, wantInput: 4096, wantOutput: 73, wantCache: 3072, wantQuota: actualQuota, complete: true, timeout: 15},
 		{name: "gemini_reports_output_without_input", path: "/v1beta/models/" + modelName + ":streamGenerateContent", request: `{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}`, format: types.RelayFormatGemini, channelType: constant.ChannelTypeGemini,
-			start:      []string{`{"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"hello"}]}}]}`},
+			start:      []string{geminiStart},
 			tail:       []string{`{"candidates":[{"index":0,"finishReason":"STOP"}]}`, `{"usageMetadata":{"candidatesTokenCount":73}}`},
 			wantOutput: 73, complete: true, estimated: true, cacheUnknown: true, timeout: 15},
 		{name: "explicit_zero_replaces_earlier_cache", path: "/v1/chat/completions", request: chatRequest, format: types.RelayFormatOpenAI, channelType: constant.ChannelTypeOpenAI,
@@ -442,12 +514,15 @@ func TestTextStreamCancellationBilling(t *testing.T) {
 			start: []string{responsesStart, `{"type":"response.failed","response":{"id":"resp_1","status":"failed"}}`}, connected: true, timeout: 15},
 		{name: "cancel_before_send", path: "/v1/chat/completions", request: chatRequest, format: types.RelayFormatOpenAI, channelType: constant.ChannelTypeOpenAI, preCancel: true, timeout: 15},
 		{name: "cancel_before_headers", path: "/v1/chat/completions", request: chatRequest, format: types.RelayFormatOpenAI, channelType: constant.ChannelTypeOpenAI, beforeHeaders: true, timeout: 15},
+		{name: "cancel_after_headers_before_first_frame_chat", path: "/v1/chat/completions", request: chatRequest, format: types.RelayFormatOpenAI, channelType: constant.ChannelTypeOpenAI, beforeFirstFrame: true, timeout: 15},
+		{name: "cancel_after_headers_before_first_frame_claude", path: "/v1/messages", request: claudeRequest, format: types.RelayFormatClaude, channelType: constant.ChannelTypeAnthropic, beforeFirstFrame: true, timeout: 15},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			constant.RelayCancelUsageTimeout = tc.timeout
 			var attempts atomic.Int32
 			clientGone, finished := make(chan struct{}), make(chan struct{})
 			upstreamStarted, upstreamClosed := make(chan struct{}), make(chan struct{})
+			scannerReading := make(chan struct{})
 			releaseUpstream := make(chan struct{})
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if attempts.Add(1) != 1 {
@@ -465,6 +540,21 @@ func TestTextStreamCancellationBilling(t *testing.T) {
 					return
 				}
 				w.Header().Set("Content-Type", "text/event-stream")
+				if tc.beforeFirstFrame {
+					// Write enough SSE comment lines to prove StreamScannerHandler has
+					// received 200 SSE headers and begun reading the body without any data frame.
+					flusher := w.(http.Flusher)
+					for range 64 {
+						_, _ = io.WriteString(w, ": "+strings.Repeat("k", 2048)+"\n\n")
+						flusher.Flush()
+					}
+					close(scannerReading)
+					select {
+					case <-r.Context().Done():
+					case <-releaseUpstream:
+					}
+					return
+				}
 				for _, frame := range tc.start {
 					_, _ = io.WriteString(w, "data: "+frame+"\n\n")
 				}
@@ -538,6 +628,27 @@ func TestTextStreamCancellationBilling(t *testing.T) {
 				}
 				cancel()
 				require.ErrorIs(t, <-requestDone, context.Canceled)
+			} else if tc.beforeFirstFrame {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				req, err := http.NewRequestWithContext(ctx, http.MethodPost, gateway.URL+tc.path, strings.NewReader(tc.request))
+				require.NoError(t, err)
+				req.Header.Set("Content-Type", "application/json")
+				requestDone := make(chan error, 1)
+				go func() {
+					response, err := client.Do(req)
+					if response != nil {
+						_ = response.Body.Close()
+					}
+					requestDone <- err
+				}()
+				select {
+				case <-scannerReading:
+				case <-time.After(5 * time.Second):
+					t.Fatal("gateway did not start reading upstream SSE body")
+				}
+				cancel()
+				<-requestDone
 			} else {
 				resp, err := client.Post(gateway.URL+tc.path, "application/json", strings.NewReader(tc.request))
 				require.NoError(t, err)
@@ -548,9 +659,16 @@ func TestTextStreamCancellationBilling(t *testing.T) {
 					for {
 						line, err := reader.ReadString('\n')
 						require.NoError(t, err)
-						if strings.HasPrefix(line, "data:") && (!tc.connected || strings.Contains(line, tc.start[len(tc.start)-1])) {
-							break
+						if !strings.HasPrefix(line, "data:") {
+							continue
 						}
+						if tc.connected && !strings.Contains(line, tc.start[len(tc.start)-1]) {
+							continue
+						}
+						if (tc.estimateOutputOnly || tc.expectEstimatedOutput) && !strings.Contains(line, "hello world") {
+							continue
+						}
+						break
 					}
 				}
 				require.NoError(t, resp.Body.Close())
@@ -566,7 +684,7 @@ func TestTextStreamCancellationBilling(t *testing.T) {
 			quota, err := model.GetUserQuota(user.Id, true)
 			require.NoError(t, err)
 			require.NoError(t, db.First(&token, token.Id).Error)
-			if tc.preCancel || tc.beforeHeaders {
+			if tc.preCancel || tc.beforeHeaders || tc.beforeFirstFrame {
 				assert.Empty(t, records)
 				if tc.preCancel {
 					assert.Zero(t, attempts.Load())
@@ -574,6 +692,11 @@ func TestTextStreamCancellationBilling(t *testing.T) {
 					assert.Equal(t, before, token.RemainQuota)
 				} else {
 					assert.Equal(t, int32(1), attempts.Load())
+					select {
+					case <-upstreamClosed:
+					case <-time.After(time.Second):
+						t.Fatal("upstream was not closed immediately on pre-first-frame cancel")
+					}
 					require.EventuallyWithT(t, func(c *assert.CollectT) {
 						balance, err := model.GetUserQuota(user.Id, true)
 						assert.NoError(c, err)
@@ -595,13 +718,28 @@ func TestTextStreamCancellationBilling(t *testing.T) {
 			require.Len(t, records, 1)
 			log := records[0]
 			if tc.cacheUnknown {
-				assert.Positive(t, log.PromptTokens)
-				assert.Equal(t, log.PromptTokens*2+tc.wantOutput*4, log.Quota)
+				if tc.wantInput > 0 {
+					assert.Equal(t, tc.wantInput, log.PromptTokens)
+				} else {
+					assert.Positive(t, log.PromptTokens)
+				}
+				if tc.expectEstimatedOutput {
+					assert.Positive(t, log.CompletionTokens)
+					assert.Equal(t, log.PromptTokens*2+log.CompletionTokens*4, log.Quota)
+				} else {
+					assert.Equal(t, log.PromptTokens*2+tc.wantOutput*4, log.Quota)
+					assert.Equal(t, tc.wantOutput, log.CompletionTokens)
+				}
+			} else if tc.estimateOutputOnly {
+				assert.Equal(t, tc.wantInput, log.PromptTokens)
+				assert.Positive(t, log.CompletionTokens)
+				// Anthropic semantic: (input*4 + cache*1 + output*8) / 2 = input*2 + cache/2 + output*4
+				assert.Equal(t, tc.wantInput*2+tc.wantCache/2+log.CompletionTokens*4, log.Quota)
 			} else {
 				assert.Equal(t, tc.wantInput, log.PromptTokens)
 				assert.Equal(t, tc.wantQuota, log.Quota)
+				assert.Equal(t, tc.wantOutput, log.CompletionTokens)
 			}
-			assert.Equal(t, tc.wantOutput, log.CompletionTokens)
 			assert.Equal(t, before-log.Quota, quota)
 			var other struct {
 				CacheTokens int `json:"cache_tokens"`
@@ -629,8 +767,11 @@ func TestTextStreamCancellationBilling(t *testing.T) {
 				assert.Equal(t, tc.cacheUnknown, strings.Contains(log.Content, "Cache usage is unknown"))
 				assert.Equal(t, tc.estimated, strings.Contains(log.Content, "Usage was estimated"))
 			}
-			if tc.noTail && tc.timeout != 0 {
+			if tc.noTail && tc.timeout != 0 && !tc.estimateOutputOnly {
 				assert.Equal(t, "timeout", other.Stream.EndReason)
+			}
+			if tc.estimateOutputOnly {
+				assert.Equal(t, "client_gone", other.Stream.EndReason)
 			}
 		})
 	}

@@ -11,7 +11,6 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/relay/channel/openrouter"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
-	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -110,9 +109,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	}
 
 	defer service.CloseResponseBodyGracefully(resp)
-	if info.RelayFormat == types.RelayFormatOpenAI && info.RelayMode == relayconstant.RelayModeChatCompletions {
-		defer helper.StartCancelledUsage(c, info, resp)()
-	}
+	defer helper.StartCancelledUsage(c, info, resp)()
 
 	model := info.UpstreamModelName
 	var responseId string
@@ -179,6 +176,9 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	})
 
 	info.StreamStatus.RequireTerminal()
+	if trackCancel && helper.CancelledBeforeFirstFrame(c, info) {
+		return nil, helper.NewClientCancelledError(c)
+	}
 
 	// 处理最后的响应
 	shouldSendLastResp := true

@@ -588,6 +588,72 @@ func TestAwsStreamHandlerStopsAtClientCancellation(t *testing.T) {
 	}
 }
 
+type readNotifyCloser struct {
+	io.ReadCloser
+	readStarted chan struct{}
+	once        sync.Once
+}
+
+func (r *readNotifyCloser) Read(p []byte) (int, error) {
+	r.once.Do(func() { close(r.readStarted) })
+	return r.ReadCloser.Read(p)
+}
+
+func TestAwsStreamHandlerRefundsWhenCancelledBeforeFirstChunk(t *testing.T) {
+	originalRelayTimeout := common.RelayTimeout
+	common.RelayTimeout = 0
+	t.Cleanup(func() {
+		common.RelayTimeout = originalRelayTimeout
+	})
+
+	requestContext, cancelRequest := context.WithCancel(context.Background())
+	t.Cleanup(cancelRequest)
+
+	readStarted := make(chan struct{})
+	client := newAwsTestClient(awsHTTPClientFunc(func(request *http.Request) (*http.Response, error) {
+		reader, writer := io.Pipe()
+		go func() {
+			defer writer.Close()
+			<-request.Context().Done()
+		}()
+		return newAwsStreamResponse(request, &readNotifyCloser{ReadCloser: reader, readStarted: readStarted}), nil
+	}))
+	c := newAwsTestContext(httptest.NewRecorder(), requestContext)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil).WithContext(requestContext)
+	info := newAwsTestRelayInfo()
+	info.RelayFormat = relaytypes.RelayFormatClaude
+	info.SetEstimatePromptTokens(4096)
+	adaptor := &Adaptor{AwsClient: client, AwsReq: newAwsStreamInput()}
+
+	type handlerResult struct {
+		err   *relaytypes.NewAPIError
+		usage *dto.Usage
+	}
+	results := make(chan handlerResult, 1)
+	go func() {
+		err, usage := awsStreamHandler(c, info, adaptor)
+		results <- handlerResult{err: err, usage: usage}
+	}()
+
+	select {
+	case <-readStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("AWS stream did not start reading")
+	}
+	cancelRequest()
+
+	select {
+	case result := <-results:
+		require.NotNil(t, result.err)
+		require.ErrorIs(t, result.err, context.Canceled)
+		assert.True(t, relaytypes.IsSkipRetryError(result.err))
+		assert.Nil(t, result.usage)
+		assert.Zero(t, info.ReceivedResponseCount)
+	case <-time.After(5 * time.Second):
+		t.Fatal("AWS stream handler did not return after client cancel before first chunk")
+	}
+}
+
 func newMantleTestInfo() *relaycommon.RelayInfo {
 	info := newAwsTestRelayInfo()
 	info.IsStream = false

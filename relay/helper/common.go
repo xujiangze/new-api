@@ -236,6 +236,14 @@ func SetEventStreamHeaders(c *gin.Context) {
 }
 
 func ClaudeData(c *gin.Context, resp dto.ClaudeResponse) error {
+	if TracksCancelledUsage(c) {
+		jsonData, err := common.Marshal(resp)
+		if err != nil {
+			common.SysError(common.LogText("error marshalling stream response: %s", err.Error()))
+			return err
+		}
+		return StreamEventData(c, resp.Type, string(jsonData))
+	}
 	if requestContextDone(c) {
 		return nil
 	}

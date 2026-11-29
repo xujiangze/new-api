@@ -7,17 +7,82 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
 )
 
-// Do not let cancelled clients retain an unbounded number of upstream streams.
-var cancelledUsageSlots = make(chan struct{}, 32)
+// cancelledUsageLimiter bounds post-disconnect upstream draining globally and
+// per user so cancelled clients cannot exhaust gateway connections or starve
+// other users. Active normal streams never occupy these slots.
+type cancelledUsageLimiter struct {
+	mu      sync.Mutex
+	active  int
+	perUser map[int]int
+}
+
+var cancelledUsageSlots = &cancelledUsageLimiter{}
+
+func (l *cancelledUsageLimiter) tryAcquire(userID int) (func(), bool) {
+	maxGlobal := constant.RelayCancelUsageMaxConcurrency
+	if maxGlobal <= 0 {
+		return nil, false
+	}
+	maxUser := constant.RelayCancelUsageUserMaxConcurrency
+	l.mu.Lock()
+	if l.active >= maxGlobal {
+		l.mu.Unlock()
+		return nil, false
+	}
+	if userID > 0 && maxUser > 0 && l.perUser[userID] >= maxUser {
+		l.mu.Unlock()
+		return nil, false
+	}
+	l.active++
+	if userID > 0 {
+		if l.perUser == nil {
+			l.perUser = make(map[int]int)
+		}
+		l.perUser[userID]++
+	}
+	l.mu.Unlock()
+
+	var releaseOnce sync.Once
+	return func() {
+		releaseOnce.Do(func() {
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			if l.active > 0 {
+				l.active--
+			}
+			if userID > 0 && l.perUser != nil {
+				if l.perUser[userID] <= 1 {
+					delete(l.perUser, userID)
+				} else {
+					l.perUser[userID]--
+				}
+			}
+		})
+	}, true
+}
+
+func cancelUsageUserID(c *gin.Context, info *relaycommon.RelayInfo) int {
+	if info != nil && info.UserId > 0 {
+		return info.UserId
+	}
+	if c != nil {
+		if id := c.GetInt("id"); id > 0 {
+			return id
+		}
+	}
+	return 0
+}
 
 func IsTextStreamCancelCandidate(info *relaycommon.RelayInfo, path string) bool {
 	if info == nil || !info.IsStream || info.ReplyCheckActive {
@@ -25,7 +90,7 @@ func IsTextStreamCancelCandidate(info *relaycommon.RelayInfo, path string) bool 
 	}
 	switch info.RelayFormat {
 	case types.RelayFormatOpenAI:
-		return info.RelayMode == relayconstant.RelayModeChatCompletions && path == "/v1/chat/completions"
+		return (info.RelayMode == relayconstant.RelayModeChatCompletions || info.RelayMode == relayconstant.RelayModeResponses) && path == "/v1/chat/completions"
 	case types.RelayFormatOpenAIResponses:
 		return info.RelayMode == relayconstant.RelayModeResponses && path == "/v1/responses"
 	case types.RelayFormatClaude:
@@ -134,6 +199,55 @@ func MarkStreamTerminalDelivered(c *gin.Context) {
 	if writer != nil && writer.watchedClient() != nil && writer.confirmedFlush {
 		writer.terminalDelivered = true
 	}
+}
+
+// MarkStreamCancelEarlyStop records that upstream has already reported exact
+// input and cache usage (e.g., Claude message_start), so a later client
+// disconnect can close upstream immediately instead of draining remaining output.
+func MarkStreamCancelEarlyStop(c *gin.Context) {
+	writer := findStreamResponseWriter(c.Writer)
+	if writer != nil && writer.watchedClient() != nil {
+		writer.cancelEarlyStop.Store(true)
+	}
+}
+
+// StopCancelledStream ends a cancelled stream immediately with ClientGone once
+// early-stop usage has already been captured.
+func StopCancelledStream(c *gin.Context, info *relaycommon.RelayInfo, sr *StreamResult) {
+	if info != nil && info.StreamStatus != nil && c != nil && c.Request != nil {
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, c.Request.Context().Err())
+	}
+	if sr != nil {
+		sr.Stop(nil)
+	}
+}
+
+// CancelledBeforeFirstFrame reports a stream whose client actively disconnected
+// before any valid upstream SSE data frame arrived.
+func CancelledBeforeFirstFrame(c *gin.Context, info *relaycommon.RelayInfo) bool {
+	if c == nil || c.Request == nil || info == nil || info.ReplyCheckActive {
+		return false
+	}
+	if info.ReceivedResponseCount > 0 {
+		return false
+	}
+	if c.Request.Context().Err() != context.Canceled {
+		return false
+	}
+	if writer := findStreamResponseWriter(c.Writer); writer != nil && writer.localWriteTimeout.Load() {
+		return false
+	}
+	return true
+}
+
+// NewClientCancelledError builds a non-retryable cancellation error so relay
+// settlement refunds pre-consumed quota without recording a channel failure.
+func NewClientCancelledError(c *gin.Context) *types.NewAPIError {
+	err := context.Canceled
+	if c != nil && c.Request != nil && c.Request.Context().Err() != nil {
+		err = c.Request.Context().Err()
+	}
+	return types.NewError(err, types.ErrorCodeDoRequestFailed, types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
 }
 
 func findStreamResponseWriter(w http.ResponseWriter) *streamResponseWriter {

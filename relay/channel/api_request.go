@@ -1,6 +1,7 @@
 package channel
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -400,8 +401,8 @@ func DoApiRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 	if err = signUpstreamRequest(a, c, info, req.Method, req.URL, req.Header); err != nil {
 		return nil, err
 	}
-	if helper.IsTextStreamCancelCandidate(info, c.Request.URL.Path) && info.GetFinalRequestRelayFormat() == info.RelayFormat {
-		info.CancelUsageEligible = permitsCancelledTextUsage(req, info)
+	if helper.IsTextStreamCancelCandidate(info, c.Request.URL.Path) {
+		info.CancelUsageEligible = permitsCancelledTextUsage(req, requestBody, info)
 	}
 	resp, err := doRequest(c, req, info)
 	if err != nil {
@@ -410,53 +411,72 @@ func DoApiRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 	return resp, nil
 }
 
+var cancelUsageInspectPaths = []string{
+	"model",                                 // 0
+	"audio",                                 // 1
+	"imageConfig",                           // 2
+	"image_config",                          // 3
+	"generationConfig.imageConfig",          // 4
+	"generation_config.image_config",        // 5
+	"generationConfig.image_config",         // 6
+	"generation_config.imageConfig",         // 7
+	"generationConfig.speechConfig",         // 8
+	"generation_config.speech_config",       // 9
+	"generationConfig.speech_config",        // 10
+	"generation_config.speechConfig",        // 11
+	"modalities",                            // 12
+	"generationConfig.responseModalities",   // 13
+	"generation_config.response_modalities", // 14
+	"generationConfig.response_modalities",  // 15
+	"generation_config.responseModalities",  // 16
+	"tools",                                 // 17
+	"extra_body",                            // 18
+	"generationConfig.candidateCount",       // 19
+	"generation_config.candidate_count",     // 20
+	"generationConfig.candidate_count",      // 21
+	"generation_config.candidateCount",      // 22
+}
+
 // Inspect the actual outbound shape: passthrough and parameter overrides can
 // request media even when the client's original parsed request did not.
-func permitsCancelledTextUsage(req *http.Request, info *common.RelayInfo) bool {
-	const maxInspectionBytes = 1 << 20
-	if req.GetBody == nil || req.ContentLength > maxInspectionBytes {
+// Large text contexts (>1 MiB) are inspected zero-copy or via ReaderAt so
+// long prompts stay eligible for post-disconnect usage collection.
+func permitsCancelledTextUsage(req *http.Request, requestBody io.Reader, info *common.RelayInfo) bool {
+	if info == nil {
 		return false
 	}
-	body, err := req.GetBody()
-	if err != nil {
+	if isMediaModelName(info.OriginModelName) || isMediaModelName(info.GetUpstreamModelName()) {
 		return false
 	}
-	defer body.Close()
-	payload, err := io.ReadAll(io.LimitReader(body, maxInspectionBytes+1))
-	if err != nil || len(payload) > maxInspectionBytes || !ojson.ValidBytes(payload) {
+	values, ok := readCancelUsageInspectFields(req, requestBody)
+	if !ok {
 		return false
 	}
-	request := ojson.ParseBytes(payload)
-	model := strings.ToLower(request.Get("model").Str)
-	if strings.Contains(model, "audio") || strings.Contains(model, "-tts") || strings.Contains(model, "-image") {
+	if isMediaModelName(values[0].Str) {
 		return false
 	}
-	for _, key := range []string{"audio", "imageConfig", "image_config", "extra_body", "generationConfig.imageConfig", "generation_config.image_config", "generationConfig.speechConfig", "generation_config.speech_config", "generationConfig.speech_config", "generation_config.speechConfig", "previous_response_id", "conversation"} {
-		if request.Get(key).Exists() {
+	for _, field := range values[1:12] {
+		if field.Exists() && field.Type != ojson.Null {
 			return false
 		}
 	}
-	for _, key := range []string{"modalities", "generationConfig.responseModalities", "generationConfig.response_modalities", "generationConfig.response_modalities", "generation_config.responseModalities"} {
-		modalities := request.Get(key)
-		if modalities.Exists() && !modalities.IsArray() {
-			return false
-		}
-		for modality := range modalities.Values() {
-			if !strings.EqualFold(modality.Str, "text") {
-				return false
-			}
-		}
-	}
-	for tool := range request.Get("tools").Values() {
-		switch tool.Get("type").Str {
-		case "image_generation", "audio_generation":
+	for _, modalities := range values[12:17] {
+		if !permitsTextOnlyModalities(modalities) {
 			return false
 		}
 	}
-	if info.RelayFormat == types.RelayFormatGemini {
+	if !permitsNonMediaTools(values[17]) {
+		return false
+	}
+	if extra := values[18]; extra.Exists() && extra.Type != ojson.Null {
+		if !permitsExtraBodyTextUsage(extra, 0) {
+			return false
+		}
+	}
+	if info.GetFinalRequestRelayFormat() == types.RelayFormatGemini {
 		info.GeminiTextCandidates = 1
-		for _, key := range []string{"generationConfig.candidateCount", "generationConfig.candidate_count", "generation_config.candidateCount", "generation_config.candidate_count"} {
-			if count := request.Get(key); count.Exists() {
+		for _, count := range values[19:23] {
+			if count.Exists() && count.Type != ojson.Null {
 				if !helper.ReportedTokenCount(count) || count.Int() < 1 {
 					return false
 				}
@@ -465,6 +485,208 @@ func permitsCancelledTextUsage(req *http.Request, info *common.RelayInfo) bool {
 		}
 	}
 	return true
+}
+
+func isMediaModelName(model string) bool {
+	lower := strings.ToLower(model)
+	return strings.Contains(lower, "audio") || strings.Contains(lower, "-tts") || strings.Contains(lower, "-image")
+}
+
+func permitsTextOnlyModalities(modalities ojson.Result) bool {
+	if !modalities.Exists() || modalities.Type == ojson.Null {
+		return true
+	}
+	if !modalities.IsArray() {
+		return false
+	}
+	for modality := range modalities.Values() {
+		if !strings.EqualFold(modality.Str, "text") {
+			return false
+		}
+	}
+	return true
+}
+
+func permitsNonMediaTools(tools ojson.Result) bool {
+	if !tools.Exists() || tools.Type == ojson.Null {
+		return true
+	}
+	for tool := range tools.Values() {
+		switch tool.Get("type").Str {
+		case "image_generation", "audio_generation":
+			return false
+		}
+	}
+	return true
+}
+
+func permitsExtraBodyTextUsage(extra ojson.Result, depth int) bool {
+	if depth > 4 || !extra.IsObject() {
+		return false
+	}
+	if isMediaModelName(extra.Get("model").Str) {
+		return false
+	}
+	for _, key := range []string{
+		"audio", "imageConfig", "image_config", "speechConfig", "speech_config",
+		"generationConfig.imageConfig", "generation_config.image_config",
+		"generationConfig.image_config", "generation_config.imageConfig",
+		"generationConfig.speechConfig", "generation_config.speech_config",
+		"generationConfig.speech_config", "generation_config.speechConfig",
+	} {
+		if field := extra.Get(key); field.Exists() && field.Type != ojson.Null {
+			return false
+		}
+	}
+	for _, key := range []string{
+		"modalities", "responseModalities", "response_modalities",
+		"generationConfig.responseModalities", "generation_config.response_modalities",
+		"generationConfig.response_modalities", "generation_config.responseModalities",
+	} {
+		if !permitsTextOnlyModalities(extra.Get(key)) {
+			return false
+		}
+	}
+	if !permitsNonMediaTools(extra.Get("tools")) {
+		return false
+	}
+	if nested := extra.Get("extra_body"); nested.Exists() && nested.Type != ojson.Null {
+		return permitsExtraBodyTextUsage(nested, depth+1)
+	}
+	return true
+}
+
+func readCancelUsageInspectFields(req *http.Request, requestBody io.Reader) ([]ojson.Result, bool) {
+	if storage := bodyStorageFromReader(requestBody); storage != nil {
+		return readCancelUsageFieldsFromStorage(storage)
+	}
+	if req != nil {
+		if storage := bodyStorageFromReader(req.Body); storage != nil {
+			return readCancelUsageFieldsFromStorage(storage)
+		}
+	}
+	if req == nil || req.GetBody == nil {
+		return nil, false
+	}
+	body, err := req.GetBody()
+	if err != nil {
+		return nil, false
+	}
+	defer body.Close()
+	if readerAt, ok := body.(io.ReaderAt); ok && req.ContentLength > 0 {
+		if !hasJSONObjectEnvelopeReaderAt(readerAt, req.ContentLength) {
+			return nil, false
+		}
+		values, err := ojson.GetManyReaderAt(readerAt, req.ContentLength, cancelUsageInspectPaths...)
+		if err != nil || len(values) != len(cancelUsageInspectPaths) {
+			return nil, false
+		}
+		return values, true
+	}
+	maxBytes := int64(max(appconstant.MaxRequestBodyMB, 128)) << 20
+	payload, err := io.ReadAll(io.LimitReader(body, maxBytes+1))
+	if err != nil || int64(len(payload)) > maxBytes {
+		return nil, false
+	}
+	return readCancelUsageFieldsFromBytes(payload)
+}
+
+func bodyStorageFromReader(reader io.Reader) common2.BodyStorage {
+	if reader == nil {
+		return nil
+	}
+	if storage, ok := reader.(common2.BodyStorage); ok {
+		return storage
+	}
+	if holder, ok := reader.(interface{ BodyStorage() common2.BodyStorage }); ok {
+		return holder.BodyStorage()
+	}
+	return nil
+}
+
+func readCancelUsageFieldsFromStorage(storage common2.BodyStorage) ([]ojson.Result, bool) {
+	if storage.Size() <= 0 {
+		return nil, false
+	}
+	if storage.IsDisk() {
+		reader, err := storage.NewReader()
+		if err != nil {
+			return nil, false
+		}
+		defer reader.Close()
+		readerAt, ok := reader.(io.ReaderAt)
+		if !ok || !hasJSONObjectEnvelopeReaderAt(readerAt, storage.Size()) {
+			return nil, false
+		}
+		values, err := ojson.GetManyReaderAt(readerAt, storage.Size(), cancelUsageInspectPaths...)
+		if err != nil || len(values) != len(cancelUsageInspectPaths) {
+			return nil, false
+		}
+		return values, true
+	}
+	data, err := storage.Bytes()
+	if err != nil {
+		return nil, false
+	}
+	return readCancelUsageFieldsFromBytes(data)
+}
+
+func readCancelUsageFieldsFromBytes(payload []byte) ([]ojson.Result, bool) {
+	trimmed := bytes.TrimSpace(payload)
+	if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
+		return nil, false
+	}
+	if len(trimmed) <= 1<<20 && !ojson.ValidBytes(trimmed) {
+		return nil, false
+	}
+	values := ojson.GetManyBytes(trimmed, cancelUsageInspectPaths...)
+	if len(values) != len(cancelUsageInspectPaths) {
+		return nil, false
+	}
+	return values, true
+}
+
+func hasJSONObjectEnvelopeReaderAt(readerAt io.ReaderAt, size int64) bool {
+	if size < 2 {
+		return false
+	}
+	const maxWhitespaceScan int64 = 4096
+	const chunkSize int64 = 256
+	var buf [chunkSize]byte
+
+	foundOpen := false
+	for offset := int64(0); offset < min(size, maxWhitespaceScan); offset += chunkSize {
+		n, err := readerAt.ReadAt(buf[:min(chunkSize, size-offset)], offset)
+		if n == 0 || (err != nil && err != io.EOF) {
+			return false
+		}
+		trimmed := bytes.TrimLeft(buf[:n], " \t\r\n")
+		if len(trimmed) > 0 {
+			if trimmed[0] != '{' {
+				return false
+			}
+			foundOpen = true
+			break
+		}
+	}
+	if !foundOpen {
+		return false
+	}
+
+	minOffset := max(int64(0), size-maxWhitespaceScan)
+	for end := size; end > minOffset; {
+		start := max(minOffset, end-chunkSize)
+		n, err := readerAt.ReadAt(buf[:end-start], start)
+		if n == 0 || (err != nil && err != io.EOF) {
+			return false
+		}
+		trimmed := bytes.TrimRight(buf[:n], " \t\r\n")
+		if len(trimmed) > 0 {
+			return trimmed[len(trimmed)-1] == '}'
+		}
+		end = start
+	}
+	return false
 }
 
 func DoFormRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody io.Reader) (*http.Response, error) {

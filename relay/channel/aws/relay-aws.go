@@ -300,6 +300,7 @@ streamLoop:
 			switch v := event.(type) {
 			case *bedrockruntimeTypes.ResponseStreamMemberChunk:
 				info.SetFirstResponseTime()
+				info.ReceivedResponseCount++
 				respErr := claude.HandleStreamResponseData(c, info, claudeInfo, string(v.Value.Bytes))
 				if respErr != nil {
 					return respErr, nil
@@ -315,6 +316,9 @@ streamLoop:
 	}
 
 	_ = stream.Close()
+	if info.ReceivedResponseCount == 0 && requestContext.Err() == context.Canceled && helper.IsTextStreamCancelCandidate(info, c.Request.URL.Path) {
+		return helper.NewClientCancelledError(c), nil
+	}
 	claude.HandleStreamFinalResponse(c, info, claudeInfo)
 	return nil, claudeInfo.Usage
 }

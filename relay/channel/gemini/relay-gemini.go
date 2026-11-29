@@ -301,11 +301,15 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 			sr.Stop(streamErr)
 			return
 		}
-		if terminal {
+		if info.RelayFormat == types.RelayFormatGemini &&
+			((!trackCancel && terminal) || (trackCancel && completeUsage && info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeCompleted))) {
 			helper.MarkStreamTerminalDelivered(c)
 		}
 	})
 	info.StreamStatus.RequireTerminal()
+	if trackCancel && helper.CancelledBeforeFirstFrame(c, info) {
+		return nil, helper.NewClientCancelledError(c)
+	}
 
 	if !hasBillableUsageMetadata {
 		if info.ReceivedResponseCount > 0 {
@@ -354,6 +358,7 @@ func isGeminiDownstreamStop(c *gin.Context, info *relaycommon.RelayInfo) bool {
 }
 
 func GeminiChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
+	defer helper.StartCancelledUsage(c, info, resp)()
 	id := helper.GetResponseID(c)
 	createAt := common.GetTimestamp()
 	finishReason := constant.FinishReasonStop
@@ -432,11 +437,14 @@ func GeminiChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *
 			}
 		}
 
+		if helper.StreamClientGone(c) {
+			return true
+		}
 		err := handleStream(c, info, response)
-		if err != nil {
+		if err != nil && !helper.StreamClientGone(c) {
 			logger.LogError(c, err.Error())
 		}
-		if isStop {
+		if isStop && !helper.StreamClientGone(c) {
 			if info.RelayFormat != types.RelayFormatClaude {
 				_ = handleStream(c, info, helper.GenerateStopResponse(id, createAt, info.UpstreamModelName, finishReason))
 			}
@@ -446,6 +454,9 @@ func GeminiChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *
 
 	if err != nil {
 		return usage, err
+	}
+	if helper.StreamClientGone(c) {
+		return usage, nil
 	}
 
 	response := helper.GenerateFinalUsageResponse(id, createAt, info.UpstreamModelName, *usage)

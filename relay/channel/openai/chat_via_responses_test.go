@@ -1,15 +1,19 @@
 package openai
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -332,4 +336,208 @@ func requireOrderedSubstrings(t *testing.T, s string, parts ...string) {
 		require.NotEqualf(t, -1, idx, "missing %q after byte offset %d", part, offset)
 		offset += idx + len(part)
 	}
+}
+
+type notifyingRecorder struct {
+	*httptest.ResponseRecorder
+	wrote chan struct{}
+	once  sync.Once
+}
+
+func (r *notifyingRecorder) Write(p []byte) (int, error) {
+	n, err := r.ResponseRecorder.Write(p)
+	if n > 0 {
+		r.once.Do(func() { close(r.wrote) })
+	}
+	return n, err
+}
+
+func (r *notifyingRecorder) WriteString(s string) (int, error) {
+	n, err := r.ResponseRecorder.WriteString(s)
+	if n > 0 {
+		r.once.Do(func() { close(r.wrote) })
+	}
+	return n, err
+}
+
+func TestCrossFormatResponsesChatStreamCancellation(t *testing.T) {
+	oldMode := gin.Mode()
+	gin.SetMode(gin.TestMode)
+	oldStreaming, oldCancelTimeout := constant.StreamingTimeout, constant.RelayCancelUsageTimeout
+	constant.StreamingTimeout, constant.RelayCancelUsageTimeout = 5, 15
+	t.Cleanup(func() {
+		gin.SetMode(oldMode)
+		constant.StreamingTimeout, constant.RelayCancelUsageTimeout = oldStreaming, oldCancelTimeout
+	})
+
+	t.Run("responses_to_chat drains final cached usage", func(t *testing.T) {
+		recorder := &notifyingRecorder{ResponseRecorder: httptest.NewRecorder(), wrote: make(chan struct{})}
+		c, _ := gin.CreateTestContext(recorder)
+		clientCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil).WithContext(clientCtx)
+		body, upstream := io.Pipe()
+		defer upstream.Close()
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"text/event-stream"}},
+			Body:       body,
+		}
+		info := &relaycommon.RelayInfo{
+			ChannelMeta:         &relaycommon.ChannelMeta{UpstreamModelName: "gpt-test"},
+			IsStream:            true,
+			CancelUsageEligible: true,
+			RelayFormat:         types.RelayFormatOpenAI,
+			ShouldIncludeUsage:  true,
+			DisablePing:         true,
+		}
+		type result struct {
+			usage *dto.Usage
+			err   *types.NewAPIError
+		}
+		done := make(chan result, 1)
+		go func() {
+			u, err := OaiResponsesToChatStreamHandler(c, info, resp)
+			done <- result{usage: u, err: err}
+		}()
+		_, err := io.WriteString(upstream, `data: {"type":"response.created","response":{"id":"resp_1","model":"gpt-test","status":"in_progress"}}`+"\n\n"+
+			`data: {"type":"response.output_text.delta","delta":"hi"}`+"\n\n")
+		require.NoError(t, err)
+		select {
+		case <-recorder.wrote:
+		case <-time.After(time.Second):
+			t.Fatal("first converted chunk was not written")
+		}
+		cancel()
+		_, err = io.WriteString(upstream, `data: {"type":"response.completed","response":{"id":"resp_1","status":"completed","usage":{"input_tokens":4096,"output_tokens":73,"total_tokens":4169,"input_tokens_details":{"cached_tokens":3072}}}}`+"\n\n")
+		require.NoError(t, err)
+		res := <-done
+		require.Nil(t, res.err)
+		require.NotNil(t, res.usage)
+		assert.Equal(t, 4096, res.usage.PromptTokens)
+		assert.Equal(t, 73, res.usage.CompletionTokens)
+		assert.Equal(t, 3072, res.usage.PromptTokensDetails.CachedTokens)
+		assert.True(t, info.StreamStatus.ClientCancelled)
+		assert.False(t, info.StreamStatus.UsageEstimated)
+		assert.True(t, info.StreamStatus.CacheUsageKnown)
+	})
+
+	t.Run("responses_to_chat refunds before first data frame", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		clientCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil).WithContext(clientCtx)
+		body, upstream := io.Pipe()
+		defer upstream.Close()
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"text/event-stream"}},
+			Body:       body,
+		}
+		info := &relaycommon.RelayInfo{
+			ChannelMeta:         &relaycommon.ChannelMeta{UpstreamModelName: "gpt-test"},
+			IsStream:            true,
+			CancelUsageEligible: true,
+			RelayFormat:         types.RelayFormatOpenAI,
+			DisablePing:         true,
+		}
+		done := make(chan *types.NewAPIError, 1)
+		go func() {
+			_, err := OaiResponsesToChatStreamHandler(c, info, resp)
+			done <- err
+		}()
+		_, err := io.WriteString(upstream, ": keep-alive\n\n")
+		require.NoError(t, err)
+		cancel()
+		apiErr := <-done
+		require.NotNil(t, apiErr)
+		require.ErrorIs(t, apiErr, context.Canceled)
+		assert.True(t, types.IsSkipRetryError(apiErr))
+	})
+
+	t.Run("chat_to_responses drains final cached usage", func(t *testing.T) {
+		recorder := &notifyingRecorder{ResponseRecorder: httptest.NewRecorder(), wrote: make(chan struct{})}
+		c, _ := gin.CreateTestContext(recorder)
+		clientCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil).WithContext(clientCtx)
+		body, upstream := io.Pipe()
+		defer upstream.Close()
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"text/event-stream"}},
+			Body:       body,
+		}
+		info := &relaycommon.RelayInfo{
+			ChannelMeta:         &relaycommon.ChannelMeta{UpstreamModelName: "gpt-test", ChannelType: constant.ChannelTypeOpenAI},
+			IsStream:            true,
+			CancelUsageEligible: true,
+			RelayFormat:         types.RelayFormatOpenAIResponses,
+			DisablePing:         true,
+		}
+		type result struct {
+			usage *dto.Usage
+			err   *types.NewAPIError
+		}
+		done := make(chan result, 1)
+		go func() {
+			u, err := OaiChatToResponsesStreamHandler(c, info, resp)
+			done <- result{usage: u, err: err}
+		}()
+		_, err := io.WriteString(upstream, `data: {"id":"chat-1","model":"gpt-test","choices":[{"index":0,"delta":{"role":"assistant","content":"hi"}}]}`+"\n\n")
+		require.NoError(t, err)
+		select {
+		case <-recorder.wrote:
+		case <-time.After(time.Second):
+			t.Fatal("first converted chunk was not written")
+		}
+		cancel()
+		_, err = io.WriteString(upstream, `data: {"id":"chat-1","model":"gpt-test","choices":[],"usage":{"prompt_tokens":4096,"completion_tokens":73,"total_tokens":4169,"prompt_tokens_details":{"cached_tokens":3072}}}`+"\n\ndata: [DONE]\n\n")
+		require.NoError(t, err)
+		res := <-done
+		require.Nil(t, res.err)
+		require.NotNil(t, res.usage)
+		assert.Equal(t, 4096, res.usage.PromptTokens)
+		assert.Equal(t, 73, res.usage.CompletionTokens)
+		assert.Equal(t, 3072, res.usage.PromptTokensDetails.CachedTokens)
+		assert.True(t, info.StreamStatus.ClientCancelled)
+		assert.False(t, info.StreamStatus.UsageEstimated)
+		assert.True(t, info.StreamStatus.CacheUsageKnown)
+		assert.False(t, helper.CancelledBeforeFirstFrame(c, info))
+	})
+
+	t.Run("chat_to_responses refunds before first data frame", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		clientCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil).WithContext(clientCtx)
+		body, upstream := io.Pipe()
+		defer upstream.Close()
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"text/event-stream"}},
+			Body:       body,
+		}
+		info := &relaycommon.RelayInfo{
+			ChannelMeta:         &relaycommon.ChannelMeta{UpstreamModelName: "gpt-test", ChannelType: constant.ChannelTypeOpenAI},
+			IsStream:            true,
+			CancelUsageEligible: true,
+			RelayFormat:         types.RelayFormatOpenAIResponses,
+			DisablePing:         true,
+		}
+		done := make(chan *types.NewAPIError, 1)
+		go func() {
+			_, err := OaiChatToResponsesStreamHandler(c, info, resp)
+			done <- err
+		}()
+		_, err := io.WriteString(upstream, ": keep-alive\n\n")
+		require.NoError(t, err)
+		cancel()
+		apiErr := <-done
+		require.NotNil(t, apiErr)
+		require.ErrorIs(t, apiErr, context.Canceled)
+		assert.True(t, types.IsSkipRetryError(apiErr))
+	})
 }

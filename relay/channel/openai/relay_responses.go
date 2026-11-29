@@ -120,6 +120,9 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 
 	common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
 	info.StreamStatus.RequireTerminal()
+	if trackCancel && helper.CancelledBeforeFirstFrame(c, info) {
+		return nil, helper.NewClientCancelledError(c)
+	}
 	usage := accumulator.Finish()
 	info.StreamStatus.UsageEstimated = !inputReported || !outputReported
 	info.StreamStatus.CacheUsageKnown = cacheReported || usage.PromptTokensDetails.CachedTokens > 0

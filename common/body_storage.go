@@ -433,6 +433,10 @@ func (r *replayableBodyReader) NewReader() (io.ReadCloser, error) {
 	return r.storage.NewReader()
 }
 
+func (r *replayableBodyReader) BodyStorage() BodyStorage {
+	return r.storage
+}
+
 // NewReplayableBodyReader returns a request body over storage with its own
 // cursor. Closing the body, as net/http does, never closes the storage.
 func NewReplayableBodyReader(storage BodyStorage) ReplayableBody {

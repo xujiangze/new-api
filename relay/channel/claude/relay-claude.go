@@ -151,9 +151,11 @@ func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 		if response == nil {
 			return nil
 		}
-		err = helper.ObjectData(c, response)
-		if err != nil {
-			logger.LogError(c, common.LogText("send_stream_response_failed: %s", err.Error()))
+		if !helper.StreamClientGone(c) {
+			err = helper.ObjectData(c, response)
+			if err != nil && !helper.StreamClientGone(c) {
+				logger.LogError(c, common.LogText("send_stream_response_failed: %s", err.Error()))
+			}
 		}
 	} else if info.RelayFormat == types.RelayFormatGemini {
 		state, err := claudeToGeminiStreamState(info)
@@ -168,8 +170,10 @@ func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 			return nil
 		}
 		countClaudeStreamBillableTools(info, &claudeResponse)
-		if sendErr := sendGeminiStreamResults(c, results); sendErr != nil {
-			return sendErr
+		if !helper.StreamClientGone(c) {
+			if sendErr := sendGeminiStreamResults(c, results); sendErr != nil && !helper.StreamClientGone(c) {
+				return sendErr
+			}
 		}
 	}
 	return nil
@@ -223,8 +227,15 @@ func sendGeminiStreamResults(c *gin.Context, results []relayconvert.ResponseResu
 		if err != nil {
 			return types.NewError(err, types.ErrorCodeBadResponseBody)
 		}
-		c.Render(-1, common.CustomEvent{Data: "data: " + string(data)})
-		_ = helper.FlushWriter(c)
+		if err := helper.StringData(c, string(data)); err != nil {
+			return types.NewError(err, types.ErrorCodeBadResponse)
+		}
+		for _, candidate := range geminiResponse.Candidates {
+			if candidate.FinishReason != nil && *candidate.FinishReason != "" && *candidate.FinishReason != "FINISH_REASON_UNSPECIFIED" {
+				helper.MarkStreamTerminalDelivered(c)
+				break
+			}
+		}
 	}
 	return nil
 }
@@ -309,6 +320,9 @@ func HandleStreamFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, clau
 	}
 	relayconvert.FinalizeClaudeStreamBillingUsage(claudeInfo)
 
+	if helper.StreamClientGone(c) {
+		return
+	}
 	if info.RelayFormat == types.RelayFormatClaude {
 		//
 	} else if info.RelayFormat == types.RelayFormatOpenAI {
@@ -320,7 +334,10 @@ func HandleStreamFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, clau
 				common.SysLog(common.LogText("send final response failed: %s", err.Error()))
 			}
 		}
-		helper.Done(c)
+		if err := helper.StringData(c, "[DONE]"); err == nil && info.StreamStatus != nil &&
+			(info.StreamStatus.IsNormalEnd() || info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeCompleted)) {
+			helper.MarkStreamTerminalDelivered(c)
+		}
 	} else if info.RelayFormat == types.RelayFormatGemini {
 		state, err := claudeToGeminiStreamState(info)
 		if err != nil {
@@ -334,6 +351,11 @@ func HandleStreamFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, clau
 		}
 		if sendErr := sendGeminiStreamResults(c, results); sendErr != nil {
 			common.SysLog(common.LogText("send final Gemini stream response failed: %s", sendErr.Error()))
+			return
+		}
+		if len(results) > 0 && info.StreamStatus != nil &&
+			(info.StreamStatus.IsNormalEnd() || info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeCompleted)) {
+			helper.MarkStreamTerminalDelivered(c)
 		}
 	}
 }
@@ -346,13 +368,24 @@ func ClaudeStreamHandler(c *gin.Context, resp *http.Response, info *relaycommon.
 		ResponseText: strings.Builder{},
 		Usage:        &dto.Usage{},
 	}
-	if info.RelayFormat == types.RelayFormatClaude {
-		defer helper.StartCancelledUsage(c, info, resp)()
-	}
+	defer helper.StartCancelledUsage(c, info, resp)()
 	trackCancel := helper.TracksCancelledUsage(c)
 	var err *types.NewAPIError
-	var cacheReported, outputReported bool
+	var inputReported, cacheReported, outputReported bool
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
+		var event ojson.Result
+		var eventType string
+		if trackCancel {
+			event = ojson.Parse(data)
+			eventType = event.Get("type").Str
+			if eventType == "message_start" {
+				inputReported = inputReported || helper.ReportedTokenCount(event.Get("message.usage.input_tokens"))
+				cacheReported = cacheReported || helper.ReportedTokenCount(event.Get("message.usage.cache_read_input_tokens"))
+				if inputReported && cacheReported {
+					helper.MarkStreamCancelEarlyStop(c)
+				}
+			}
+		}
 		err = HandleStreamResponseData(c, info, claudeInfo, data)
 		if err != nil {
 			sr.Stop(err)
@@ -361,20 +394,31 @@ func ClaudeStreamHandler(c *gin.Context, resp *http.Response, info *relaycommon.
 		if !trackCancel {
 			return
 		}
-		event := ojson.Parse(data)
-		switch event.Get("type").Str {
+		switch eventType {
 		case "message_start":
-			cacheReported = helper.ReportedTokenCount(event.Get("message.usage.cache_read_input_tokens"))
+			if inputReported && cacheReported && helper.StreamClientGone(c) {
+				helper.StopCancelledStream(c, info, sr)
+				return
+			}
 		case "message_delta":
+			inputReported = inputReported || helper.ReportedTokenCount(event.Get("usage.input_tokens"))
 			cacheReported = cacheReported || helper.ReportedTokenCount(event.Get("usage.cache_read_input_tokens"))
 			outputReported = outputReported || helper.ReportedTokenCount(event.Get("usage.output_tokens"))
 		case "message_stop":
 			if helper.StreamClientGone(c) {
 				sr.Done()
 			}
+		default:
+			if inputReported && cacheReported && helper.StreamClientGone(c) {
+				helper.StopCancelledStream(c, info, sr)
+				return
+			}
 		}
 	})
 	info.StreamStatus.RequireTerminal()
+	if (trackCancel || helper.IsTextStreamCancelCandidate(info, c.Request.URL.Path)) && helper.CancelledBeforeFirstFrame(c, info) {
+		return nil, helper.NewClientCancelledError(c)
+	}
 	if err != nil && !helper.StreamClientGone(c) {
 		return nil, err
 	}

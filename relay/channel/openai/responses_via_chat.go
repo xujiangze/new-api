@@ -4,8 +4,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -68,6 +71,10 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		return nil, types.NewOpenAIError(fmt.Errorf("invalid response"), types.ErrorCodeBadResponse, http.StatusInternalServerError)
 	}
 	defer service.CloseResponseBodyGracefully(resp)
+	defer helper.StartCancelledUsage(c, info, resp)()
+	trackCancel := helper.TracksCancelledUsage(c)
+	var observedUsage *dto.Usage
+	var inputReported, outputReported, cacheReported bool
 
 	responseID := helper.GetResponseID(c)
 	state, err := relayconvert.NewResponseStreamState(types.RelayFormatOpenAI, types.RelayFormatOpenAIResponses, relayconvert.ResponseStreamOptions{
@@ -84,12 +91,18 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 	var upstreamFailure *types.NewAPIError
 
 	sendEvent := func(event relayconvert.ChatToResponsesStreamEvent) bool {
+		if helper.StreamClientGone(c) {
+			return true
+		}
 		data, err := common.Marshal(event.Payload)
 		if err != nil {
 			streamErr = types.NewOpenAIError(err, types.ErrorCodeJsonMarshalFailed, http.StatusInternalServerError)
 			return false
 		}
 		if err := helper.ResponseChunkData(c, dto.ResponsesStreamResponse{Type: event.Type}, string(data)); err != nil {
+			if helper.StreamClientGone(c) {
+				return true
+			}
 			// When the client went away the upstream already produced output,
 			// so the stream stops and settles normally instead of failing; any
 			// other write error stays a server error.
@@ -99,6 +112,9 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			}
 			streamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
 			return false
+		}
+		if slices.Contains([]string{"response.completed", "response.done", "response.incomplete", "response.failed"}, event.Type) {
+			helper.MarkStreamTerminalDelivered(c)
 		}
 		return true
 	}
@@ -156,6 +172,40 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		}
 
 		info.ObserveResponseModel(chunk.Model)
+		for _, choice := range chunk.Choices {
+			if choice.FinishReason != nil && *choice.FinishReason != "" {
+				if *choice.FinishReason == constant.FinishReasonContentFilter {
+					info.PerformanceBusinessRejection = true
+				}
+				info.StreamStatus.MarkCompleted()
+			}
+		}
+		if trackCancel {
+			wireUsage := ojson.Get(data, "usage")
+			current := chunk.Usage
+			if current == nil && info.ChannelType == constant.ChannelTypeOpenAI && helper.ReportedTokenCount(ojson.Get(data, "timings.cache_n")) {
+				current = &dto.Usage{}
+			}
+			if current != nil {
+				applyUsagePostProcessing(info, current, common.StringToByteSlice(data))
+				observedUsage = dto.MergeUsageNonZero(observedUsage, current)
+				if helper.ReportedTokenCount(wireUsage.Get("prompt_tokens")) {
+					inputReported = true
+					observedUsage.PromptTokens = current.PromptTokens
+				}
+				if helper.ReportedTokenCount(wireUsage.Get("completion_tokens")) {
+					outputReported = true
+					observedUsage.CompletionTokens = current.CompletionTokens
+				}
+				if count, reported := reportedStreamCacheTokens(info, wireUsage, data, current); reported {
+					cacheReported = true
+					observedUsage.PromptTokensDetails.CachedTokens = count
+					if observedUsage.InputTokensDetails != nil {
+						observedUsage.InputTokensDetails.CachedTokens = count
+					}
+				}
+			}
+		}
 		results, err := service.ConvertStreamResponseChunk(c, info, state, &chunk)
 		if err != nil {
 			if failResponsesStream(err) {
@@ -167,30 +217,71 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			stopStream(sr, streamErr)
 			return
 		}
-		for _, result := range results {
-			event, ok := result.Value.(relayconvert.ChatToResponsesStreamEvent)
-			if !ok {
-				streamErr = types.NewOpenAIError(fmt.Errorf("expected OAI responses stream event, got %T", result.Value), types.ErrorCodeBadResponse, http.StatusInternalServerError)
-				stopStream(sr, streamErr)
-				return
-			}
-			if !sendEvent(event) {
-				stopStream(sr, streamErr)
-				return
+		if !helper.StreamClientGone(c) {
+			for _, result := range results {
+				event, ok := result.Value.(relayconvert.ChatToResponsesStreamEvent)
+				if !ok {
+					streamErr = types.NewOpenAIError(fmt.Errorf("expected OAI responses stream event, got %T", result.Value), types.ErrorCodeBadResponse, http.StatusInternalServerError)
+					stopStream(sr, streamErr)
+					return
+				}
+				if !sendEvent(event) {
+					stopStream(sr, streamErr)
+					return
+				}
 			}
 		}
 	})
 
-	if streamErr != nil {
+	info.StreamStatus.RequireTerminal()
+	if trackCancel && helper.CancelledBeforeFirstFrame(c, info) {
+		return nil, helper.NewClientCancelledError(c)
+	}
+	if streamErr != nil && !helper.StreamClientGone(c) {
 		return nil, streamErr
 	}
 
 	usage := state.Usage()
 	noUpstreamUsage := usage == nil || usage.TotalTokens == 0
-	if upstreamFailure != nil && noUpstreamUsage && state.UsageText() == "" {
+	if upstreamFailure != nil && noUpstreamUsage && state.UsageText() == "" && observedUsage == nil {
 		// The stream failed before any output reached the client, which
 		// already received response.failed: the request is not charged.
 		return nil, upstreamFailure
+	}
+	if trackCancel {
+		info.StreamStatus.UsageEstimated = !inputReported || !outputReported
+		info.StreamStatus.CacheUsageKnown = cacheReported || (observedUsage != nil && observedUsage.PromptTokensDetails.CachedTokens > 0) || (usage != nil && usage.PromptTokensDetails.CachedTokens > 0)
+	}
+	if helper.StreamClientGone(c) {
+		if observedUsage != nil {
+			usage = observedUsage
+		} else if usage == nil {
+			usage = &dto.Usage{}
+		}
+		if !inputReported {
+			usage.PromptTokens = info.GetEstimatePromptTokens()
+		}
+		if !outputReported {
+			estimate := service.ResponseText2Usage(c, state.UsageText(), info.UpstreamModelName, usage.PromptTokens)
+			usage.CompletionTokens = estimate.CompletionTokens
+		}
+		usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+		if billing := usage.BillingUsage; billing != nil && billing.OpenAIUsage != nil {
+			snapshot := billing.OpenAIUsage
+			snapshot.PromptTokens, snapshot.InputTokens = usage.PromptTokens, usage.PromptTokens
+			snapshot.CompletionTokens, snapshot.OutputTokens = usage.CompletionTokens, usage.CompletionTokens
+			snapshot.TotalTokens = usage.TotalTokens
+			if cacheReported {
+				cached := usage.PromptTokensDetails.CachedTokens
+				snapshot.PromptCacheHitTokens = cached
+				snapshot.PromptTokensDetails.CachedTokens = cached
+				if snapshot.InputTokensDetails != nil {
+					snapshot.InputTokensDetails.CachedTokens = cached
+				}
+			}
+			billing.Estimated = billing.Estimated || info.StreamStatus.UsageEstimated
+		}
+		return usage, nil
 	}
 	if noUpstreamUsage {
 		usage = service.ResponseText2Usage(c, state.UsageText(), info.UpstreamModelName, info.GetEstimatePromptTokens())

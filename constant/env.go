@@ -3,12 +3,22 @@ package constant
 var StreamingTimeout int
 
 const (
-	DefaultRelayCancelUsageTimeout = 15
-	MaxRelayCancelUsageTimeout     = 60
+	DefaultRelayCancelUsageTimeout            = 300
+	MaxRelayCancelUsageTimeout                = 1800
+	DefaultRelayCancelUsageMaxConcurrency     = 128
+	MaxRelayCancelUsageMaxConcurrency         = 4096
+	DefaultRelayCancelUsageUserMaxConcurrency = 8
+	MaxRelayCancelUsageUserMaxConcurrency     = 128
 )
 
 // RelayCancelUsageTimeout bounds text SSE usage collection after a downstream disconnect, in seconds.
 var RelayCancelUsageTimeout = DefaultRelayCancelUsageTimeout
+
+// RelayCancelUsageMaxConcurrency bounds global concurrent cancelled text SSE streams still draining upstream.
+var RelayCancelUsageMaxConcurrency = DefaultRelayCancelUsageMaxConcurrency
+
+// RelayCancelUsageUserMaxConcurrency bounds per-user concurrent cancelled text SSE streams still draining upstream; 0 disables the per-user cap.
+var RelayCancelUsageUserMaxConcurrency = DefaultRelayCancelUsageUserMaxConcurrency
 var DifyDebug bool
 var MaxFileDownloadMB int
 var StreamScannerMaxBufferMB int

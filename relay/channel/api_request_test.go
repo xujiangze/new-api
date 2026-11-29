@@ -2,11 +2,16 @@ package channel
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strings"
 	"testing"
 
+	"github.com/QuantumNous/new-api/common"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -216,4 +221,125 @@ func TestToWebSocketURL(t *testing.T) {
 	} {
 		assert.Equal(t, want, toWebSocketURL(input), input)
 	}
+}
+
+func TestPermitsCancelledTextUsage(t *testing.T) {
+	largePadding := strings.Repeat("a", 1200<<10) // > 1 MiB
+	for _, tc := range []struct {
+		name           string
+		payload        string
+		relayFormat    types.RelayFormat
+		finalFormat    types.RelayFormat
+		want           bool
+		wantCandidates int
+	}{
+		{
+			name:        "standard text chat",
+			payload:     `{"model":"gpt-5","stream":true,"messages":[{"role":"user","content":"hi"}]}`,
+			relayFormat: types.RelayFormatOpenAI, finalFormat: types.RelayFormatOpenAI,
+			want: true,
+		},
+		{
+			name:        "large body over 1 MiB stays eligible",
+			payload:     `{"model":"gpt-5","stream":true,"messages":[{"role":"user","content":"` + largePadding + `"}]}`,
+			relayFormat: types.RelayFormatOpenAI, finalFormat: types.RelayFormatOpenAI,
+			want: true,
+		},
+		{
+			name:        "large body over 1 MiB with media field still rejected",
+			payload:     `{"model":"gpt-5","stream":true,"messages":[{"role":"user","content":"` + largePadding + `"}],"audio":{"voice":"alloy"}}`,
+			relayFormat: types.RelayFormatOpenAI, finalFormat: types.RelayFormatOpenAI,
+			want: false,
+		},
+		{
+			name:        "previous_response_id and conversation allowed",
+			payload:     `{"model":"gpt-5","stream":true,"previous_response_id":"resp_1","conversation":"conv_1","input":"hi"}`,
+			relayFormat: types.RelayFormatOpenAIResponses, finalFormat: types.RelayFormatOpenAIResponses,
+			want: true,
+		},
+		{
+			name:        "text-only extra_body allowed",
+			payload:     `{"model":"deepseek-r1","stream":true,"extra_body":{"enable_thinking":true,"chat_template_kwargs":{"thinking":true}},"messages":[{"role":"user","content":"hi"}]}`,
+			relayFormat: types.RelayFormatOpenAI, finalFormat: types.RelayFormatOpenAI,
+			want: true,
+		},
+		{
+			name:        "extra_body with audio rejected",
+			payload:     `{"model":"gpt-5","stream":true,"extra_body":{"audio":{"voice":"alloy"}},"messages":[{"role":"user","content":"hi"}]}`,
+			relayFormat: types.RelayFormatOpenAI, finalFormat: types.RelayFormatOpenAI,
+			want: false,
+		},
+		{
+			name:        "extra_body with non-text modalities rejected",
+			payload:     `{"model":"gpt-5","stream":true,"extra_body":{"modalities":["text","audio"]},"messages":[{"role":"user","content":"hi"}]}`,
+			relayFormat: types.RelayFormatOpenAI, finalFormat: types.RelayFormatOpenAI,
+			want: false,
+		},
+		{
+			name:        "extra_body with image_generation tool rejected",
+			payload:     `{"model":"gpt-5","stream":true,"extra_body":{"tools":[{"type":"image_generation"}]},"messages":[{"role":"user","content":"hi"}]}`,
+			relayFormat: types.RelayFormatOpenAI, finalFormat: types.RelayFormatOpenAI,
+			want: false,
+		},
+		{
+			name:        "cross-format to Gemini reads candidateCount",
+			payload:     `{"generationConfig":{"candidateCount":3},"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`,
+			relayFormat: types.RelayFormatOpenAI, finalFormat: types.RelayFormatGemini,
+			want: true, wantCandidates: 3,
+		},
+		{
+			name:        "audio model name rejected",
+			payload:     `{"model":"gpt-4o-audio-preview","stream":true,"messages":[{"role":"user","content":"hi"}]}`,
+			relayFormat: types.RelayFormatOpenAI, finalFormat: types.RelayFormatOpenAI,
+			want: false,
+		},
+		{
+			name:        "invalid json rejected",
+			payload:     `{invalid`,
+			relayFormat: types.RelayFormatOpenAI, finalFormat: types.RelayFormatOpenAI,
+			want: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			storage, err := common.CreateBodyStorage([]byte(tc.payload))
+			require.NoError(t, err)
+			defer storage.Close()
+			body := common.NewReplayableBodyReader(storage)
+			req, err := http.NewRequest(http.MethodPost, "https://upstream.example/v1/chat/completions", body)
+			require.NoError(t, err)
+			ApplyUpstreamBodyMetadata(req, body)
+			info := &relaycommon.RelayInfo{
+				IsStream:                true,
+				RelayFormat:             tc.relayFormat,
+				FinalRequestRelayFormat: tc.finalFormat,
+				ChannelMeta:             &relaycommon.ChannelMeta{},
+			}
+			got := permitsCancelledTextUsage(req, body, info)
+			assert.Equal(t, tc.want, got)
+			if tc.wantCandidates > 0 {
+				assert.Equal(t, tc.wantCandidates, info.GeminiTextCandidates)
+			}
+		})
+	}
+
+	t.Run("disk-backed ReaderAt over 1 MiB with whitespace padding", func(t *testing.T) {
+		payload := strings.Repeat(" ", 300) + `{"model":"gpt-5","stream":true,"messages":[{"role":"user","content":"` + largePadding + `"}]}` + strings.Repeat("\n", 300)
+		file, err := os.CreateTemp(t.TempDir(), "cancel-usage-body-*.json")
+		require.NoError(t, err)
+		defer file.Close()
+		_, err = file.WriteString(payload)
+		require.NoError(t, err)
+		req, err := http.NewRequest(http.MethodPost, "https://upstream.example/v1/chat/completions", nil)
+		require.NoError(t, err)
+		req.ContentLength = int64(len(payload))
+		req.GetBody = func() (io.ReadCloser, error) {
+			return os.Open(file.Name())
+		}
+		info := &relaycommon.RelayInfo{
+			IsStream:                true,
+			RelayFormat:             types.RelayFormatOpenAI,
+			FinalRequestRelayFormat: types.RelayFormatOpenAI,
+		}
+		assert.True(t, permitsCancelledTextUsage(req, nil, info))
+	})
 }

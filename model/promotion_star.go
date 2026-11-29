@@ -31,6 +31,7 @@ var (
 	ErrPromotionStarConflict          = errors.New("promotion star idempotency conflict")
 	ErrPromotionStarRefundExceeded    = errors.New("promotion star refund exceeds original consumption")
 	ErrPromotionStarOriginalUnsettled = errors.New("original promotion star consumption is not finalized")
+	ErrPromotionStarBatchAccessDenied = errors.New("promotion star review batch is not available to this session")
 	ErrPromotionStarLedgerImmutable   = errors.New("promotion star ledger is append only")
 	promotionStarReadyDB              atomic.Pointer[gorm.DB]
 )

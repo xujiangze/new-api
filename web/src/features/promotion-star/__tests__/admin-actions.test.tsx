@@ -196,6 +196,81 @@ function mockVerification(scope: string) {
   })
 }
 
+function reviewBatchFixture(id: number): PromotionReviewBatchPage {
+  return {
+    batch: {
+      id,
+      snapshot_hash: `snapshot-${id}`,
+      action: 'confirm',
+      reason: `Receipt investigation for batch ${id}`,
+      status: 'preview',
+      expires_at_ms: Date.now() + 600000,
+      created_at_ms: 1795305600000,
+      authorized_at_ms: 0,
+      total: 1,
+      eligible_count: 1,
+      ineligible_count: 0,
+      consumption_quota: '500000.25',
+      refund_quota: '0',
+      processed_count: 0,
+      success_count: 0,
+      skip_count: 0,
+      fail_count: 0,
+      remaining_count: 1,
+    },
+    items: [],
+    total: 1,
+    p: 1,
+    page_size: 20,
+  }
+}
+
+function mockReviewBatchReads() {
+  return vi.spyOn(api, 'get').mockImplementation(async (url, config) => {
+    if (url === '/api/verify/methods') {
+      return verificationRequirements('admin.promotion_star.review_batch')
+    }
+    if (url === '/api/promotion-star/admin/review-events') {
+      const params: { p?: number } = config?.params ?? {}
+      return {
+        data: {
+          success: true,
+          data: {
+            items: [
+              {
+                id: params.p === 2 ? 6 : 5,
+                event_key: 'request:review-receipt',
+                user_id: 18,
+                invitee_user_id: 21,
+                kind: 'consumption',
+                source: 'wallet_usage',
+                state: 'review',
+                quota: '500000.25',
+                settled_at_ms: 1795305600000,
+                updated_at_ms: 1795305600100,
+                can_confirm: true,
+                review_reason: 'Funding requires reconciliation',
+              },
+            ],
+            total: 21,
+            p: params.p ?? 1,
+            page_size: 20,
+          },
+        },
+      }
+    }
+    if (url.startsWith('/api/promotion-star/admin/review-batches/')) {
+      return {
+        data: {
+          success: true,
+          data: reviewBatchFixture(Number(url.split('/').at(-1))),
+        },
+      }
+    }
+    throw new Error(`Unexpected review read: ${url}`)
+  })
+}
+
 async function verify() {
   await userEvent.type(
     await screen.findByLabelText('Authenticator code or backup code'),
@@ -745,6 +820,237 @@ it('review selection is cleared by paging or draft edits and all-filtered previe
   expect(
     screen.queryByRole('button', { name: 'Review batch execution' })
   ).not.toBeInTheDocument()
+})
+
+it('batch history controls created previews through Back, Forward, refresh and direct URL changes without resetting the review list', async () => {
+  const get = mockReviewBatchReads()
+  vi.spyOn(api, 'post').mockResolvedValue({
+    data: { success: true, data: reviewBatchFixture(41) },
+  })
+  const router = await renderAdminPage(
+    '/promotion-star-admin?tab=review&review_batch=52'
+  )
+  await screen.findByText('Batch 52')
+  await userEvent.click(screen.getAllByRole('button', { name: 'Close' })[0])
+  await waitFor(() =>
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  )
+  await userEvent.click(screen.getByRole('button', { name: 'Go to next page' }))
+  await screen.findByRole('checkbox', { name: 'Select event 6' })
+  await userEvent.type(screen.getByLabelText('Invitee user ID'), '22')
+  await userEvent.click(
+    screen.getByRole('checkbox', { name: 'Select event 6' })
+  )
+  await userEvent.click(
+    screen.getByRole('button', { name: 'Preview bulk confirmation' })
+  )
+  await userEvent.type(
+    screen.getByLabelText('Review reason'),
+    'Receipt investigation for batch 41'
+  )
+  await userEvent.click(
+    screen.getByRole('button', { name: 'Create batch preview' })
+  )
+  await screen.findByText('Batch 41')
+  await waitFor(() =>
+    expect(router.state.location.search.review_batch).toBe(41)
+  )
+  const savedUrl = router.state.location.href
+
+  await act(async () => router.history.back())
+  await waitFor(() =>
+    expect(router.state.location.search.review_batch).toBeUndefined()
+  )
+  await waitFor(() =>
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  )
+  expect(screen.getByLabelText('Invitee user ID')).toHaveValue('22')
+  expect(screen.getByRole('checkbox', { name: 'Select event 6' })).toBeVisible()
+
+  await act(async () => router.history.back())
+  expect(await screen.findByText('Batch 52')).toBeVisible()
+  expect(router.state.location.search.review_batch).toBe(52)
+  expect(
+    screen.queryByText('Receipt investigation for batch 41')
+  ).not.toBeInTheDocument()
+  await act(async () => router.history.forward())
+  await waitFor(() =>
+    expect(router.state.location.search.review_batch).toBeUndefined()
+  )
+  await waitFor(() =>
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  )
+  await act(async () => router.history.forward())
+  expect(await screen.findByText('Batch 41')).toBeVisible()
+  expect(router.state.location.search.review_batch).toBe(41)
+
+  cleanup()
+  client.clear()
+  const restored = await renderAdminPage(savedUrl)
+  expect(await screen.findByText('Batch 41')).toBeVisible()
+  await act(async () => {
+    await restored.navigate({
+      to: '/promotion-star-admin',
+      search: { tab: 'review', review_batch: 52 },
+    })
+  })
+  expect(await screen.findByText('Batch 52')).toBeVisible()
+  expect(screen.queryByText('Batch 41')).not.toBeInTheDocument()
+  await act(async () => {
+    await restored.navigate({
+      to: '/promotion-star-admin',
+      search: { tab: 'review' },
+    })
+  })
+  await waitFor(() =>
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  )
+  expect(get).toHaveBeenCalledWith(
+    '/api/promotion-star/admin/review-events',
+    expect.objectContaining({ params: { p: 2, page_size: 20 } })
+  )
+})
+
+it('a URL batch change cancels a pending preview and its late result cannot change the URL or cache', async () => {
+  mockReviewBatchReads()
+  let resolvePreview!: (response: { data: object }) => void
+  const pending = new Promise<{ data: object }>((resolve) => {
+    resolvePreview = resolve
+  })
+  const post = vi.spyOn(api, 'post').mockReturnValue(pending)
+  const router = await renderAdminPage('/promotion-star-admin?tab=review')
+  await userEvent.click(
+    await screen.findByRole('checkbox', { name: 'Select event 5' })
+  )
+  await userEvent.click(
+    screen.getByRole('button', { name: 'Preview bulk confirmation' })
+  )
+  await userEvent.type(
+    screen.getByLabelText('Review reason'),
+    'Receipt investigation for batch 41'
+  )
+  await userEvent.click(
+    screen.getByRole('button', { name: 'Create batch preview' })
+  )
+  await waitFor(() => expect(post).toHaveBeenCalledTimes(1))
+  const signal = post.mock.calls[0][2]?.signal
+  await act(async () => {
+    await router.navigate({
+      to: '/promotion-star-admin',
+      search: { tab: 'review', review_batch: 52 },
+    })
+  })
+  expect(await screen.findByText('Batch 52')).toBeVisible()
+  expect(signal?.aborted).toBe(true)
+  await act(async () =>
+    resolvePreview({ data: { success: true, data: reviewBatchFixture(41) } })
+  )
+  expect(router.state.location.search.review_batch).toBe(52)
+  expect(screen.queryByText('Batch 41')).not.toBeInTheDocument()
+  expect(
+    client
+      .getQueryCache()
+      .findAll({ queryKey: ['promotion-star', 1, 'admin', 'review-batch', 41] })
+  ).toHaveLength(0)
+})
+
+it('direct batch switching cancels an older detail request before a late response can display its snapshot', async () => {
+  const get = mockReviewBatchReads()
+  const read = get.getMockImplementation()
+  if (!read) throw new Error('Review reads must be configured')
+  let resolveBatch!: (response: { data: object }) => void
+  const pending = new Promise<{ data: object }>((resolve) => {
+    resolveBatch = resolve
+  })
+  get.mockImplementation((url, config) =>
+    url.endsWith('/52') ? pending : read(url, config)
+  )
+  const router = await renderAdminPage(
+    '/promotion-star-admin?tab=review&review_batch=52'
+  )
+  await waitFor(() =>
+    expect(get).toHaveBeenCalledWith(
+      '/api/promotion-star/admin/review-batches/52',
+      expect.objectContaining({ signal: expect.any(AbortSignal) })
+    )
+  )
+  const signal = get.mock.calls.find(([url]) => url.endsWith('/52'))?.[1]
+    ?.signal
+  await act(async () => {
+    await router.navigate({
+      to: '/promotion-star-admin',
+      search: { tab: 'review', review_batch: 41 },
+    })
+  })
+  expect(await screen.findByText('Batch 41')).toBeVisible()
+  await act(async () =>
+    resolveBatch({ data: { success: true, data: reviewBatchFixture(52) } })
+  )
+  expect(signal?.aborted).toBe(true)
+  expect(
+    screen.queryByText('Receipt investigation for batch 52')
+  ).not.toBeInTheDocument()
+  expect(router.state.location.search.review_batch).toBe(41)
+  expect(
+    client
+      .getQueryCache()
+      .findAll({ queryKey: ['promotion-star', 1, 'admin', 'review-batch', 52] })
+  ).toHaveLength(0)
+})
+
+it('clearing the URL during batch verification cancels it and a late proof never executes or reopens the batch', async () => {
+  mockReviewBatchReads()
+  let resolveProof!: (response: { data: object }) => void
+  const pending = new Promise<{ data: object }>((resolve) => {
+    resolveProof = resolve
+  })
+  const post = vi.spyOn(api, 'post').mockReturnValue(pending)
+  const router = await renderAdminPage(
+    '/promotion-star-admin?tab=review&review_batch=52'
+  )
+  await screen.findByText('Batch 52')
+  await waitFor(() =>
+    expect(
+      screen.getByRole('button', { name: 'Review batch execution' })
+    ).toBeEnabled()
+  )
+  await userEvent.click(
+    screen.getByRole('button', { name: 'Review batch execution' })
+  )
+  await userEvent.click(
+    await screen.findByRole('button', { name: 'Verify and execute batch' })
+  )
+  await verify()
+  await waitFor(() => expect(post).toHaveBeenCalledTimes(1))
+  const signal = post.mock.calls[0][2]?.signal
+  await act(async () => {
+    await router.navigate({
+      to: '/promotion-star-admin',
+      search: { tab: 'review' },
+    })
+  })
+  await waitFor(() =>
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  )
+  expect(signal?.aborted).toBe(true)
+  await act(async () =>
+    resolveProof({
+      data: {
+        success: true,
+        data: {
+          proof_token: 'late-single-use-proof',
+          scope: 'admin.promotion_star.review_batch',
+          method: '2fa',
+          expires_at: Math.floor(Date.now() / 1000) + 60,
+        },
+      },
+    })
+  )
+  expect(
+    post.mock.calls.filter(([url]) => url.endsWith('/execute'))
+  ).toHaveLength(0)
+  expect(router.state.location.search.review_batch).toBeUndefined()
+  expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
 })
 
 it('bulk review binds a frozen snapshot to verification and retains partial outcomes instead of reporting complete success', async () => {

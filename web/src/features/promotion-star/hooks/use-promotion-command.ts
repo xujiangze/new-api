@@ -198,9 +198,17 @@ export function usePromotionCommand() {
         'AUTH_SESSION_REQUIRED',
         'AUTH_SESSION_INVALID',
         'AUTH_SESSION_REVOKED',
+        'AUTH_INSUFFICIENT_PRIVILEGE',
         'SECURITY_ACTION_FORBIDDEN',
       ].includes(authError.code ?? '')
-      if (getServerErrorStatus(error) === 403 && revoked) access.deny()
+      const status = getServerErrorStatus(error)
+      if (
+        operation.current === current &&
+        !current.signal.aborted &&
+        (status === 401 || (status === 403 && revoked))
+      ) {
+        access.deny()
+      }
       if (operation.current === current && !current.signal.aborted) {
         onFailure?.(authError)
         handleServerError(authError)

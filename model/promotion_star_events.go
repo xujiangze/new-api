@@ -219,6 +219,30 @@ func UpdatePromotionStarEventState(tx *gorm.DB, eventKey, state, evidence string
 	})
 }
 
+// promotionStarRefundTotal applies the original consumption's settlement and
+// cumulative refund bounds to both review previews and locked finalization.
+func promotionStarRefundTotal(original PromotionStarEvent, amount decimal.Decimal, settledAtMS int64) (total decimal.Decimal, fullyRefunded bool, err error) {
+	if original.State != PromotionStarEventPending && original.State != PromotionStarEventProcessed && original.State != PromotionStarEventIgnored {
+		return decimal.Zero, false, ErrPromotionStarOriginalUnsettled
+	}
+	if settledAtMS < original.SettledAtMS {
+		return decimal.Zero, false, ErrPromotionStarInvalid
+	}
+	basis, err := decimal.NewFromString(original.Quota)
+	if err != nil {
+		return decimal.Zero, false, err
+	}
+	refunded, err := decimal.NewFromString(original.RefundedQuota)
+	if err != nil {
+		return decimal.Zero, false, err
+	}
+	refunded = refunded.Add(amount)
+	if refunded.GreaterThan(basis) {
+		return decimal.Zero, false, ErrPromotionStarRefundExceeded
+	}
+	return refunded, refunded.Equal(basis), nil
+}
+
 // promotionStarFinalize resolves final eligibility exactly once. Processing later
 // only applies this snapshot, even after suspension, rule changes or user deletion.
 func promotionStarFinalize(tx *gorm.DB, event *PromotionStarEvent, input PromotionStarFinalizeInput) error {
@@ -286,23 +310,9 @@ func promotionStarFinalize(tx *gorm.DB, event *PromotionStarEvent, input Promoti
 			if err := lockForUpdate(tx).First(&original, event.OriginalEventID).Error; err != nil {
 				return err
 			}
-			if original.State != PromotionStarEventPending && original.State != PromotionStarEventProcessed && original.State != PromotionStarEventIgnored {
-				return ErrPromotionStarOriginalUnsettled
-			}
-			if input.SettledAtMS < original.SettledAtMS {
-				return ErrPromotionStarInvalid
-			}
-			basis, err := decimal.NewFromString(original.Quota)
+			refunded, fullyRefunded, err := promotionStarRefundTotal(original, amount, input.SettledAtMS)
 			if err != nil {
 				return err
-			}
-			refunded, err := decimal.NewFromString(original.RefundedQuota)
-			if err != nil {
-				return err
-			}
-			refunded = refunded.Add(amount)
-			if refunded.GreaterThan(basis) {
-				return ErrPromotionStarRefundExceeded
 			}
 			event.RuleID, event.RateBPS = original.RuleID, original.RateBPS
 			reversal := amount.Mul(decimal.NewFromInt(int64(original.RateBPS))).Shift(-4)
@@ -310,7 +320,7 @@ func promotionStarFinalize(tx *gorm.DB, event *PromotionStarEvent, input Promoti
 			if err != nil {
 				return err
 			}
-			if refunded.Equal(basis) {
+			if fullyRefunded {
 				commission, err := decimal.NewFromString(original.CommissionQuota)
 				if err != nil {
 					return err

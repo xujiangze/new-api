@@ -39,16 +39,27 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { api } from '@/lib/api'
 import { useAuthStore } from '@/stores/auth-store'
 
+import { PromotionStarAdmin } from '../admin'
 import { PromotionStarView } from '../admin-view'
+import { getPromotionReviewBatch } from '../api'
 import { PromotionAccess } from '../components/promotion-access'
 import {
   PromotionInvitees,
   PromotionLedger,
 } from '../components/promotion-records'
+import { PromotionReview } from '../components/promotion-review'
+import { PromotionReviewBatchDialog } from '../components/promotion-review-batch-dialog'
 import { PromotionSummary } from '../components/promotion-summary'
 import { canViewPromotion, requirePromotionAccess } from '../lib/access'
-import { promotionAdminViewSearch } from '../lib/admin-view'
-import type { PromotionAdminProfile, PromotionOverview } from '../types'
+import {
+  promotionAdminViewSearch,
+  promotionManagementSearch,
+} from '../lib/admin-view'
+import type {
+  PromotionAdminProfile,
+  PromotionOverview,
+  PromotionReviewBatchPage,
+} from '../types'
 
 const filters = { start_date: '2026-11-01', end_date: '2026-11-22' }
 const totals = {
@@ -82,6 +93,7 @@ async function renderPromotionView(path: string) {
   const management = createRoute({
     getParentRoute: () => auth,
     path: '/promotion-star-admin/',
+    validateSearch: promotionManagementSearch,
   })
   const page = createRoute({
     getParentRoute: () => auth,
@@ -91,7 +103,24 @@ async function renderPromotionView(path: string) {
   const router = createRouter({
     routeTree: root.addChildren([
       auth.addChildren([
-        management,
+        management.update({
+          component: function PromotionManagementRoute() {
+            const search = management.useSearch()
+            const navigate = management.useNavigate()
+            return (
+              <PromotionStarAdmin
+                search={search}
+                onSearchChange={(next) =>
+                  void navigate({
+                    from: '/promotion-star-admin/',
+                    to: '/promotion-star-admin',
+                    search: next,
+                  })
+                }
+              />
+            )
+          },
+        }),
         page.update({
           component: function PromotionViewRoute() {
             const params = page.useParams()
@@ -128,6 +157,46 @@ function renderFeature(
       <PromotionAccess scope={scope}>{children}</PromotionAccess>
     </QueryClientProvider>
   )
+}
+
+function batchAccessError(status: number, data: object): AxiosError {
+  return new AxiosError('Access denied', undefined, undefined, undefined, {
+    status,
+    data: {
+      success: false,
+      message: 'Unauthorized, insufficient privileges',
+      ...data,
+    },
+  } as AxiosResponse)
+}
+
+function batchPage(id: number): PromotionReviewBatchPage {
+  return {
+    batch: {
+      id,
+      snapshot_hash: `private-snapshot-${id}`,
+      action: 'confirm',
+      reason: `Private batch ${id} receipt evidence`,
+      status: 'preview',
+      expires_at_ms: Date.now() + 600000,
+      created_at_ms: 1795305600000,
+      authorized_at_ms: 0,
+      total: 1,
+      eligible_count: 1,
+      ineligible_count: 0,
+      consumption_quota: '123456789.125',
+      refund_quota: '0',
+      processed_count: 0,
+      success_count: 0,
+      skip_count: 0,
+      fail_count: 0,
+      remaining_count: 1,
+    },
+    items: [],
+    total: 1,
+    p: 1,
+    page_size: 20,
+  }
 }
 
 beforeEach(() => {
@@ -317,6 +386,535 @@ it('a revoked self API response clears cached summaries and removes the capabili
   expect(
     client.getQueryCache().findAll({ queryKey: ['promotion-star', 7] })
   ).toHaveLength(0)
+})
+
+it('an exact batch-object denial erases every sensitive page, preserves retry and leaves other management access usable', async () => {
+  useAuthStore.getState().auth.setUser({ id: 1, username: 'admin', role: 100 })
+  const batchPrefix = ['promotion-star', 1, 'admin', 'review-batch', 52]
+  const activeKey = [...batchPrefix, { p: 1, page_size: 20 }]
+  client.setQueryData(activeKey, batchPage(52))
+  client.setQueryData([...batchPrefix, { p: 2, page_size: 20 }], batchPage(52))
+  client.setQueryData([...batchPrefix, { p: 1, page_size: 50 }], batchPage(52))
+  const otherBatchKey = [
+    'promotion-star',
+    1,
+    'admin',
+    'review-batch',
+    41,
+    { p: 1, page_size: 20 },
+  ]
+  const otherActorKey = [
+    'promotion-star',
+    2,
+    'admin',
+    'review-batch',
+    52,
+    { p: 1, page_size: 20 },
+  ]
+  const selfKey = ['promotion-star', 1, 'self', 'overview']
+  const otherBatch = batchPage(41)
+  const otherActorBatch = batchPage(52)
+  client.setQueryData(otherBatchKey, otherBatch)
+  client.setQueryData(otherActorKey, otherActorBatch)
+  client.setQueryData(selfKey, { permitted: true })
+  let rejectActive!: (error: unknown) => void
+  const activeRead = new Promise<never>((_, reject) => {
+    rejectActive = reject
+  })
+  let resolveOtherPage!: (response: { data: object }) => void
+  const otherRead = new Promise<{ data: object }>((resolve) => {
+    resolveOtherPage = resolve
+  })
+  let first = true
+  let permitted = false
+  const get = vi.spyOn(api, 'get').mockImplementation(async (url, config) => {
+    if (url === '/api/promotion-star/admin/review-batches/52') {
+      const params: { p?: number } = config?.params ?? {}
+      if (params.p === 3) return otherRead
+      if (first) {
+        first = false
+        return activeRead
+      }
+      if (!permitted) {
+        throw batchAccessError(403, {
+          code: 'PROMOTION_STAR_BATCH_ACCESS_DENIED',
+        })
+      }
+      return { data: { success: true, data: batchPage(52) } }
+    }
+    if (url === '/api/promotion-star/admin/review-batches/41') {
+      return { data: { success: true, data: batchPage(41) } }
+    }
+    return {
+      data: {
+        success: true,
+        data: { items: [], total: 0, p: 1, page_size: 20 },
+      },
+    }
+  })
+  await renderPromotionView('/promotion-star-admin?tab=review&review_batch=52')
+  await screen.findByText('Private batch 52 receipt evidence')
+  const otherPage = client
+    .fetchQuery({
+      queryKey: [...batchPrefix, { p: 3, page_size: 20 }],
+      queryFn: ({ signal }) =>
+        getPromotionReviewBatch(52, { p: 3, page_size: 20 }, signal),
+    })
+    .catch((error: unknown) => error)
+  await waitFor(() =>
+    expect(get).toHaveBeenCalledWith(
+      '/api/promotion-star/admin/review-batches/52',
+      expect.objectContaining({ params: { p: 3, page_size: 20 } })
+    )
+  )
+  const otherSignal = get.mock.calls.find(([, config]) => {
+    const params: { p?: number } = config?.params ?? {}
+    return params.p === 3
+  })?.[1]?.signal
+  await act(async () =>
+    rejectActive(
+      batchAccessError(403, { code: 'PROMOTION_STAR_BATCH_ACCESS_DENIED' })
+    )
+  )
+  expect(
+    await screen.findByText('Failed to load Promotion Star data')
+  ).toBeVisible()
+  expect(
+    screen.queryByText('Promotion Star access is unavailable')
+  ).not.toBeInTheDocument()
+  expect(
+    screen.queryByText('Private batch 52 receipt evidence')
+  ).not.toBeInTheDocument()
+  expect(screen.queryByText('Batch 52')).not.toBeInTheDocument()
+  expect(
+    screen.queryByText('Selected consumption basis')
+  ).not.toBeInTheDocument()
+  expect(
+    screen.queryByRole('dialog', { name: 'Bulk reconciliation confirmation' })
+  ).not.toBeInTheDocument()
+  expect(screen.getByRole('button', { name: 'Retry' })).toBeEnabled()
+  expect(client.getQueryState(activeKey)?.status).toBe('error')
+  expect(
+    client
+      .getQueryCache()
+      .findAll({ queryKey: batchPrefix })
+      .every((query) => query.state.data === undefined)
+  ).toBe(true)
+  expect(otherSignal?.aborted).toBe(true)
+  expect(client.getQueryData(otherBatchKey)).toEqual(otherBatch)
+  expect(client.getQueryData(otherActorKey)).toEqual(otherActorBatch)
+  expect(client.getQueryData(selfKey)).toEqual({ permitted: true })
+  await act(async () =>
+    resolveOtherPage({ data: { success: true, data: batchPage(52) } })
+  )
+  await otherPage
+  expect(
+    client
+      .getQueryCache()
+      .findAll({ queryKey: batchPrefix })
+      .every((query) => query.state.data === undefined)
+  ).toBe(true)
+  await userEvent.click(screen.getAllByRole('button', { name: 'Close' })[0])
+  await waitFor(() =>
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  )
+  expect(screen.getByRole('tab', { name: 'Reconciliation' })).toBeVisible()
+  expect(screen.getByLabelText('Original record ID')).toBeVisible()
+  await userEvent.type(screen.getByLabelText('Review batch ID'), '41')
+  await userEvent.click(
+    screen.getByRole('button', { name: 'Open review batch' })
+  )
+  expect(await screen.findByText('Batch 41')).toBeVisible()
+  await userEvent.click(screen.getAllByRole('button', { name: 'Close' })[0])
+  await userEvent.clear(screen.getByLabelText('Review batch ID'))
+  await userEvent.type(screen.getByLabelText('Review batch ID'), '52')
+  await userEvent.click(
+    screen.getByRole('button', { name: 'Open review batch' })
+  )
+  expect(
+    await screen.findByText('Failed to load Promotion Star data')
+  ).toBeVisible()
+  permitted = true
+  await userEvent.click(screen.getByRole('button', { name: 'Retry' }))
+  expect(await screen.findByText('Batch 52')).toBeVisible()
+  await userEvent.click(screen.getAllByRole('button', { name: 'Close' })[0])
+  await userEvent.click(screen.getByRole('tab', { name: 'Promotion profiles' }))
+  expect(
+    await screen.findByRole('button', { name: 'Grant Promotion Star' })
+  ).toBeVisible()
+})
+
+it('a standalone created batch discards its local snapshot fallback when the server denies that batch', async () => {
+  useAuthStore.getState().auth.setUser({ id: 1, username: 'admin', role: 100 })
+  let rejectBatch!: (error: unknown) => void
+  const pending = new Promise<never>((_, reject) => {
+    rejectBatch = reject
+  })
+  vi.spyOn(api, 'get').mockImplementation(async (url) => {
+    if (url.endsWith('/review-batches/52')) return pending
+    return {
+      data: {
+        success: true,
+        data: {
+          items: [
+            {
+              id: 5,
+              event_key: 'request:receipt',
+              user_id: 18,
+              invitee_user_id: 21,
+              source: 'wallet_usage',
+              state: 'review',
+              quota: '500000',
+              settled_at_ms: 1795305600000,
+              updated_at_ms: 1795305600100,
+              can_confirm: true,
+              review_reason: 'Funding requires reconciliation',
+            },
+          ],
+          total: 1,
+          p: 1,
+          page_size: 20,
+        },
+      },
+    }
+  })
+  vi.spyOn(api, 'post').mockResolvedValue({
+    data: { success: true, data: batchPage(52) },
+  })
+  const view = renderFeature(
+    <PromotionReviewBatchDialog
+      selection={{ selection: 'ids', event_ids: [5] }}
+      count={1}
+      action='confirm'
+      onClose={vi.fn()}
+    />,
+    'admin'
+  )
+  await userEvent.type(
+    screen.getByLabelText('Review reason'),
+    'Receipt evidence'
+  )
+  await userEvent.click(
+    screen.getByRole('button', { name: 'Create batch preview' })
+  )
+  await screen.findByText('Batch 52')
+  await act(async () =>
+    rejectBatch(
+      batchAccessError(403, { code: 'PROMOTION_STAR_BATCH_ACCESS_DENIED' })
+    )
+  )
+  expect(
+    await screen.findByText('Failed to load Promotion Star data')
+  ).toBeVisible()
+  expect(
+    screen.queryByText('Private batch 52 receipt evidence')
+  ).not.toBeInTheDocument()
+  expect(screen.queryByText('Batch 52')).not.toBeInTheDocument()
+  expect(
+    screen.queryByText('Selected consumption basis')
+  ).not.toBeInTheDocument()
+  expect(
+    screen.queryByText('Promotion Star access is unavailable')
+  ).not.toBeInTheDocument()
+  act(() => {
+    void client.refetchQueries({
+      queryKey: ['promotion-star', 1, 'admin', 'review-batch', 52],
+    })
+  })
+  expect(
+    screen.queryByText('Private batch 52 receipt evidence')
+  ).not.toBeInTheDocument()
+  expect(screen.queryByText('Batch 52')).not.toBeInTheDocument()
+  expect(
+    screen.queryByRole('button', { name: 'Create batch preview' })
+  ).not.toBeInTheDocument()
+  view.unmount()
+})
+
+it.each([
+  {
+    label: 'role revocation',
+    status: 403,
+    data: { code: 'PROMOTION_STAR_FORBIDDEN' },
+  },
+  {
+    label: 'middleware role revocation',
+    status: 403,
+    data: { code: 'AUTH_INSUFFICIENT_PRIVILEGE' },
+  },
+  {
+    label: 'unknown denial',
+    status: 403,
+    data: { code: 'UNRECOGNIZED_FORBIDDEN' },
+  },
+  { label: 'message-only denial', status: 403, data: {} },
+  {
+    label: 'a nested code rather than the top-level contract',
+    status: 403,
+    data: { error: { code: 'PROMOTION_STAR_BATCH_ACCESS_DENIED' } },
+  },
+  {
+    label: 'final session failure',
+    status: 401,
+    data: { code: 'AUTH_SESSION_INVALID' },
+  },
+  {
+    label: 'an object code with the wrong HTTP status',
+    status: 401,
+    data: { code: 'PROMOTION_STAR_BATCH_ACCESS_DENIED' },
+  },
+])(
+  'batch detail fails closed on $label and late data cannot restore actor-scope caches',
+  async ({ status, data }) => {
+    useAuthStore
+      .getState()
+      .auth.setUser({ id: 1, username: 'admin', role: 100 })
+    client.setQueryData(
+      [
+        'promotion-star',
+        1,
+        'admin',
+        'review-batch',
+        52,
+        { p: 2, page_size: 20 },
+      ],
+      batchPage(52)
+    )
+    client.setQueryData(
+      ['promotion-star', 1, 'admin', 'profile', 7],
+      adminProfile
+    )
+    let resolveEvents!: (response: { data: object }) => void
+    const pending = new Promise<{ data: object }>((resolve) => {
+      resolveEvents = resolve
+    })
+    const get = vi.spyOn(api, 'get').mockImplementation(async (url) => {
+      if (url.endsWith('/review-events')) return pending
+      throw batchAccessError(status, data)
+    })
+    await renderPromotionView(
+      '/promotion-star-admin?tab=review&review_batch=52'
+    )
+    expect(
+      await screen.findByText('Promotion Star access is unavailable')
+    ).toBeVisible()
+    expect(screen.queryByRole('tab')).not.toBeInTheDocument()
+    expect(
+      screen.queryByLabelText('Original record ID')
+    ).not.toBeInTheDocument()
+    const signal = get.mock.calls.find(([url]) =>
+      url.endsWith('/review-events')
+    )?.[1]?.signal
+    await act(async () =>
+      resolveEvents({
+        data: {
+          success: true,
+          data: { items: [], total: 0, p: 1, page_size: 20 },
+        },
+      })
+    )
+    expect(signal?.aborted).toBe(true)
+    expect(
+      client
+        .getQueryCache()
+        .findAll({ queryKey: ['promotion-star', 1, 'admin'] })
+    ).toHaveLength(0)
+  }
+)
+
+it('a batch-object denial during verification cancels the proof and does not replay execution', async () => {
+  useAuthStore.getState().auth.setUser({ id: 1, username: 'admin', role: 100 })
+  const scope = 'admin.promotion_star.review_batch'
+  let denyBatch = false
+  vi.spyOn(api, 'get').mockImplementation(async (url) => {
+    if (url === '/api/verify/methods') {
+      return {
+        data: {
+          success: true,
+          data: {
+            scope,
+            methods: [{ method: '2fa', available: true }],
+            oauth_providers: [],
+            password_encryption_enabled: false,
+          },
+        },
+      }
+    }
+    if (url.endsWith('/review-batches/52')) {
+      if (denyBatch) {
+        throw batchAccessError(403, {
+          code: 'PROMOTION_STAR_BATCH_ACCESS_DENIED',
+        })
+      }
+      return { data: { success: true, data: batchPage(52) } }
+    }
+    return {
+      data: {
+        success: true,
+        data: { items: [], total: 0, p: 1, page_size: 20 },
+      },
+    }
+  })
+  let resolveProof!: (response: { data: object }) => void
+  const pending = new Promise<{ data: object }>((resolve) => {
+    resolveProof = resolve
+  })
+  const post = vi.spyOn(api, 'post').mockReturnValue(pending)
+  renderFeature(<PromotionReview batchId={52} />, 'admin')
+  await screen.findByText('Batch 52')
+  await waitFor(() =>
+    expect(
+      screen.getByRole('button', { name: 'Review batch execution' })
+    ).toBeEnabled()
+  )
+  await userEvent.click(
+    screen.getByRole('button', { name: 'Review batch execution' })
+  )
+  await userEvent.click(
+    await screen.findByRole('button', { name: 'Verify and execute batch' })
+  )
+  await userEvent.type(
+    await screen.findByLabelText('Authenticator code or backup code'),
+    '123456'
+  )
+  await userEvent.click(screen.getByRole('button', { name: 'Verify' }))
+  await waitFor(() => expect(post).toHaveBeenCalledTimes(1))
+  const signal = post.mock.calls[0][2]?.signal
+  denyBatch = true
+  await act(async () => {
+    await client.refetchQueries({
+      queryKey: ['promotion-star', 1, 'admin', 'review-batch', 52],
+    })
+  })
+  expect(
+    await screen.findByText('Failed to load Promotion Star data')
+  ).toBeVisible()
+  expect(
+    screen.queryByText('Private batch 52 receipt evidence')
+  ).not.toBeInTheDocument()
+  expect(
+    screen.queryByLabelText('Authenticator code or backup code')
+  ).not.toBeInTheDocument()
+  expect(signal?.aborted).toBe(true)
+  await act(async () =>
+    resolveProof({
+      data: {
+        success: true,
+        data: {
+          proof_token: 'late-proof',
+          scope,
+          method: '2fa',
+          expires_at: Math.floor(Date.now() / 1000) + 60,
+        },
+      },
+    })
+  )
+  expect(
+    post.mock.calls.filter(([url]) => url.endsWith('/execute'))
+  ).toHaveLength(0)
+  expect(
+    screen.queryByText('Promotion Star access is unavailable')
+  ).not.toBeInTheDocument()
+})
+
+it.each([
+  { status: 403, code: 'AUTH_INSUFFICIENT_PRIVILEGE' },
+  { status: 401, code: 'AUTH_SESSION_INVALID' },
+])(
+  'a final command failure $status/$code clears the administrator scope without replay',
+  async ({ status, code }) => {
+    useAuthStore
+      .getState()
+      .auth.setUser({ id: 1, username: 'admin', role: 100 })
+    const scope = 'admin.promotion_star.review_batch'
+    vi.spyOn(api, 'get').mockImplementation(async (url) => {
+      if (url === '/api/verify/methods') {
+        return {
+          data: {
+            success: true,
+            data: {
+              scope,
+              methods: [{ method: '2fa', available: true }],
+              oauth_providers: [],
+              password_encryption_enabled: false,
+            },
+          },
+        }
+      }
+      if (url.endsWith('/review-batches/52')) {
+        return { data: { success: true, data: batchPage(52) } }
+      }
+      return {
+        data: {
+          success: true,
+          data: { items: [], total: 0, p: 1, page_size: 20 },
+        },
+      }
+    })
+    const post = vi.spyOn(api, 'post').mockImplementation(async (url) => {
+      if (url === '/api/verify') {
+        return {
+          data: {
+            success: true,
+            data: {
+              proof_token: 'single-use-proof',
+              scope,
+              method: '2fa',
+              expires_at: Math.floor(Date.now() / 1000) + 60,
+            },
+          },
+        }
+      }
+      throw batchAccessError(status, { code })
+    })
+    client.setQueryData(
+      ['promotion-star', 1, 'admin', 'profile', 7],
+      adminProfile
+    )
+    renderFeature(<PromotionReview batchId={52} />, 'admin')
+    await screen.findByText('Batch 52')
+    await waitFor(() =>
+      expect(
+        screen.getByRole('button', { name: 'Review batch execution' })
+      ).toBeEnabled()
+    )
+    await userEvent.click(
+      screen.getByRole('button', { name: 'Review batch execution' })
+    )
+    await userEvent.click(
+      await screen.findByRole('button', { name: 'Verify and execute batch' })
+    )
+    await userEvent.type(
+      await screen.findByLabelText('Authenticator code or backup code'),
+      '123456'
+    )
+    await userEvent.click(screen.getByRole('button', { name: 'Verify' }))
+    expect(
+      await screen.findByText('Promotion Star access is unavailable')
+    ).toBeVisible()
+    expect(
+      client
+        .getQueryCache()
+        .findAll({ queryKey: ['promotion-star', 1, 'admin'] })
+    ).toHaveLength(0)
+    expect(
+      post.mock.calls.filter(([url]) => url.endsWith('/execute'))
+    ).toHaveLength(1)
+    expect(
+      post.mock.calls.filter(([url]) => url === '/api/verify')
+    ).toHaveLength(1)
+  }
+)
+
+it('a non-batch query does not opt into the batch-object exception even for its exact code', async () => {
+  vi.spyOn(api, 'get').mockRejectedValue(
+    batchAccessError(403, { code: 'PROMOTION_STAR_BATCH_ACCESS_DENIED' })
+  )
+  renderFeature(<PromotionInvitees filters={filters} />)
+  expect(
+    await screen.findByText('Promotion Star access is unavailable')
+  ).toBeVisible()
+  expect(useAuthStore.getState().auth.user?.promotion_star_enabled).toBe(false)
 })
 
 it('failed business responses show an error rather than empty success and retry the same scope', async () => {

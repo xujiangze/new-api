@@ -206,6 +206,36 @@ func PreviewPromotionStarReviewBatch(identity AuthSessionIdentity, input Promoti
 			}
 			return 0
 		})
+		simulatedOriginals := make(map[int64]PromotionStarEvent)
+		if input.Action == PromotionStarReviewActionConfirm {
+			for _, event := range events {
+				if event.Kind == PromotionStarKindConsumption {
+					simulatedOriginals[event.ID] = event
+				}
+			}
+			originalIDs := make([]int64, 0)
+			seenOriginals := make(map[int64]bool)
+			for _, event := range events {
+				if event.Kind != PromotionStarKindRefund || seenOriginals[event.OriginalEventID] {
+					continue
+				}
+				seenOriginals[event.OriginalEventID] = true
+				if _, selected := simulatedOriginals[event.OriginalEventID]; !selected {
+					originalIDs = append(originalIDs, event.OriginalEventID)
+				}
+			}
+			// Load each external dependency once, within this preview transaction.
+			// Chunked IN queries also fit older SQLite parameter limits.
+			for ids := range slices.Chunk(originalIDs, 500) {
+				var originals []PromotionStarEvent
+				if err := tx.Where("id IN ?", ids).Find(&originals).Error; err != nil {
+					return err
+				}
+				for _, original := range originals {
+					simulatedOriginals[original.ID] = original
+				}
+			}
+		}
 		now := time.Now().UnixMilli()
 		batch := PromotionStarReviewBatch{
 			OwnerID: identity.UserID, SessionID: identity.SessionID, UserAuthVersion: identity.UserAuthVersion, SessionVersion: identity.SessionVersion,
@@ -219,15 +249,49 @@ func PreviewPromotionStarReviewBatch(identity AuthSessionIdentity, input Promoti
 		items := make([]PromotionStarReviewBatchItem, 0, len(events))
 		consumption, refund := decimal.Zero, decimal.Zero
 		for i, event := range events {
+			amount, err := promotionStarQuota(event.Quota, false)
+			if err != nil {
+				return err
+			}
 			canConfirm := PromotionStarReviewCanConfirm(event.State, event.SettledAtMS, event.ReviewReason) && !strings.Contains(event.InternalEvidence, PromotionStarReviewRealtime)
-			eligible := input.Action == PromotionStarReviewActionExclude || canConfirm
 			ineligibleReason := ""
-			if !eligible {
-				ineligibleReason = "unsettled"
-				if strings.Contains(event.InternalEvidence, PromotionStarReviewRealtime) || strings.Contains(event.ReviewReason, PromotionStarReviewRealtime) {
-					ineligibleReason = "realtime"
+			if input.Action == PromotionStarReviewActionConfirm {
+				switch {
+				case !canConfirm:
+					ineligibleReason = "unsettled"
+					if strings.Contains(event.InternalEvidence, PromotionStarReviewRealtime) || strings.Contains(event.ReviewReason, PromotionStarReviewRealtime) {
+						ineligibleReason = "realtime"
+					}
+				case event.Kind == PromotionStarKindRefund:
+					original := simulatedOriginals[event.OriginalEventID]
+					refunded, _, err := promotionStarRefundTotal(original, amount, event.SettledAtMS)
+					switch {
+					case errors.Is(err, ErrPromotionStarOriginalUnsettled):
+						ineligibleReason = "original_unsettled"
+					case errors.Is(err, ErrPromotionStarRefundExceeded):
+						ineligibleReason = "refund_exceeded"
+					case errors.Is(err, ErrPromotionStarInvalid):
+						ineligibleReason = "not_eligible"
+					case err != nil:
+						return err
+					default:
+						// A rejected refund must not spend the remaining capacity.
+						original.RefundedQuota = refunded.String()
+						simulatedOriginals[original.ID] = original
+					}
+					canConfirm = err == nil
+				default:
+					// Model the earlier selected consumption's finalized state in
+					// a separate copy, never in the immutable event snapshot.
+					original := event
+					original.State = PromotionStarEventPending
+					if original.RuleID == 0 || amount.IsZero() {
+						original.State = PromotionStarEventIgnored
+					}
+					simulatedOriginals[original.ID] = original
 				}
 			}
+			eligible := input.Action == PromotionStarReviewActionExclude || canConfirm
 			item := PromotionStarReviewBatchItem{
 				BatchID: batch.ID, Position: i + 1, EventID: event.ID, EventKey: event.EventKey, OriginalEventKey: event.OriginalEventKey, OriginalEventID: event.OriginalEventID,
 				UserID: event.PromoterUserID, InviteeUserID: event.UserID, Kind: event.Kind, Source: event.Source, State: event.State, Quota: event.Quota,
@@ -240,10 +304,6 @@ func PreviewPromotionStarReviewBatch(identity AuthSessionIdentity, input Promoti
 				batch.EligibleCount++
 			} else {
 				batch.IneligibleCount++
-			}
-			amount, err := promotionStarQuota(event.Quota, false)
-			if err != nil {
-				return err
 			}
 			if event.Kind == PromotionStarKindRefund {
 				refund = refund.Add(amount)
@@ -356,7 +416,7 @@ func GetPromotionStarReviewBatch(identity AuthSessionIdentity, batchID int64, pa
 			return err
 		}
 		if !promotionStarReviewBatchOwner(result.Batch, identity) {
-			return ErrPromotionStarForbidden
+			return ErrPromotionStarBatchAccessDenied
 		}
 		result.Total = result.Batch.Total
 		if result.Batch.Status == PromotionStarReviewBatchRunning && result.Batch.RunExpiresAtMS <= time.Now().UnixMilli() {

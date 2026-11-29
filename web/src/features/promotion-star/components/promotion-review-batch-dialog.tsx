@@ -52,6 +52,7 @@ import { useAuthStore } from '@/stores/auth-store'
 import { getPromotionReviewBatch, previewPromotionReviewBatch } from '../api'
 import { usePromotionCommand } from '../hooks/use-promotion-command'
 import {
+  isPromotionBatchAccessDenied,
   usePromotionAccess,
   usePromotionQuery,
 } from '../hooks/use-promotion-query'
@@ -97,7 +98,9 @@ export function PromotionReviewBatchDialog(
   const access = usePromotionAccess()
   const client = useQueryClient()
   const command = usePromotionCommand()
+  const cancelCommand = command.cancel
   const previewController = useRef<AbortController | null>(null)
+  const [createdBatchId, setCreatedBatchId] = useState<number | undefined>()
   const [snapshot, setSnapshot] = useState<PromotionReviewBatchHeader | null>(
     null
   )
@@ -119,7 +122,7 @@ export function PromotionReviewBatchDialog(
     defaultValues: { reason: '' },
   })
   const params = { p: pagination.pageIndex + 1, page_size: pagination.pageSize }
-  const batchId = props.batchId ?? snapshot?.id
+  const batchId = props.batchId ?? createdBatchId
   const creating = batchId === undefined && props.selection !== undefined
   const query = usePromotionQuery(
     ['review-batch', batchId, params],
@@ -129,9 +132,11 @@ export function PromotionReviewBatchDialog(
       }
       return getPromotionReviewBatch(batchId, params, signal)
     },
-    batchId !== undefined
+    batchId !== undefined,
+    { batchAccessId: batchId }
   )
-  const header = query.data?.batch ?? snapshot
+  const batchAccessDenied = isPromotionBatchAccessDenied(query.error)
+  const header = batchAccessDenied ? null : (query.data?.batch ?? snapshot)
   const expired =
     header !== null &&
     header.authorized_at_ms === 0 &&
@@ -146,7 +151,7 @@ export function PromotionReviewBatchDialog(
     header.status !== 'completed' &&
     header.remaining_count > 0
   let title = t('Review batch details')
-  const batchAction = header?.action ?? props.action
+  const batchAction = header?.action ?? (creating ? props.action : undefined)
   if (batchAction === 'confirm') title = t('Bulk reconciliation confirmation')
   if (batchAction === 'exclude') title = t('Bulk commission exclusion')
   const statusLabels = {
@@ -207,6 +212,13 @@ export function PromotionReviewBatchDialog(
   }
 
   useEffect(() => () => previewController.current?.abort(), [])
+  useEffect(() => {
+    if (!batchAccessDenied) return
+    setSnapshot(null)
+    setConfirming(false)
+    previewController.current?.abort()
+    cancelCommand()
+  }, [batchAccessDenied, cancelCommand])
   const headerId = header?.id
   const headerExpiresAt = header?.expires_at_ms
   const headerAuthorizedAt = header?.authorized_at_ms
@@ -367,6 +379,7 @@ export function PromotionReviewBatchDialog(
                         return
                       }
                       props.onBatchCreated?.(undefined)
+                      setCreatedBatchId(undefined)
                       setSnapshot(null)
                       setPagination({ pageIndex: 0, pageSize: 20 })
                       setInterrupted(false)
@@ -497,15 +510,20 @@ export function PromotionReviewBatchDialog(
                       ],
                       result
                     )
+                    if (props.onBatchCreated) {
+                      props.onBatchCreated(result.batch.id)
+                      return
+                    }
+                    setCreatedBatchId(result.batch.id)
                     setSnapshot(result.batch)
                     setPagination({
                       pageIndex: result.p - 1,
                       pageSize: result.page_size,
                     })
-                    props.onBatchCreated?.(result.batch.id)
                   } catch (error) {
                     if (current.signal.aborted) return
-                    if (getServerErrorStatus(error) === 403) access.deny()
+                    const status = getServerErrorStatus(error)
+                    if (status === 403 || status === 401) access.deny()
                     handleServerError(AuthOperationError.from(error))
                   } finally {
                     preview.reset()

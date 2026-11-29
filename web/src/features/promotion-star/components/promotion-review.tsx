@@ -22,7 +22,7 @@ import type {
   ColumnFiltersState,
   RowSelectionState,
 } from '@tanstack/react-table'
-import { useId, useState } from 'react'
+import { useEffect, useId, useState } from 'react'
 import { useForm } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { z } from 'zod'
@@ -203,6 +203,9 @@ function PromotionReviewList(props: {
     props.batchId
   )
   const existingBatchId = props.onBatchIdChange ? props.batchId : localBatchId
+  useEffect(() => {
+    if (existingBatchId !== undefined) setBatch(null)
+  }, [existingBatchId])
   const batchIdForm = useForm<{ batch_id: string }>({
     resolver: zodResolver(
       z.object({
@@ -221,8 +224,11 @@ function PromotionReviewList(props: {
     defaultValues: { batch_id: '' },
   })
   const changeBatchId = (batchId: number | undefined) => {
+    if (props.onBatchIdChange) {
+      props.onBatchIdChange(batchId)
+      return
+    }
     setLocalBatchId(batchId)
-    props.onBatchIdChange?.(batchId)
   }
   const [allFiltered, setAllFiltered] = useState(false)
   const [promoter, setPromoter] = useState(
@@ -827,10 +833,13 @@ function PromotionReviewList(props: {
           }}
         />
       )}
-      {batch && (
+      {batch && existingBatchId === undefined && (
         <PromotionReviewBatchDialog
           {...batch}
-          onBatchCreated={changeBatchId}
+          onBatchCreated={(batchId) => {
+            setBatch(null)
+            changeBatchId(batchId)
+          }}
           onClose={() => {
             setBatch(null)
             changeBatchId(undefined)
@@ -838,7 +847,7 @@ function PromotionReviewList(props: {
           }}
         />
       )}
-      {!batch && existingBatchId !== undefined && (
+      {existingBatchId !== undefined && (
         <PromotionReviewBatchDialog
           key={existingBatchId}
           batchId={existingBatchId}

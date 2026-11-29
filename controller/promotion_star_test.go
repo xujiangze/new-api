@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -695,9 +696,17 @@ func TestPromotionStarReviewBatchSnapshotAndProofSecurity(t *testing.T) {
 		assert.Equal(t, event.State, stored.State, "preview cannot finalize events")
 	}
 	batchPath := fmt.Sprintf("/api/promotion-star/admin/review-batches/%d", preview.Batch.ID)
-	assert.Equal(t, http.StatusForbidden, promotionStarAPIRequest(engine, http.MethodGet, batchPath, otherToken, "", "").Code)
 	_, secondSession := promotionStarAPISession(t, admin.Id)
-	assert.Equal(t, http.StatusForbidden, promotionStarAPIRequest(engine, http.MethodGet, batchPath, secondSession, "", "").Code, "same actor cannot borrow a different browser session")
+	for _, accessToken := range []string{otherToken, secondSession} {
+		response := promotionStarAPIRequest(engine, http.MethodGet, batchPath, accessToken, "", "")
+		assert.Equal(t, http.StatusForbidden, response.Code, "batch ownership is bound to both actor and browser session")
+		var denied map[string]any
+		require.NoError(t, common.Unmarshal(response.Body.Bytes(), &denied))
+		assert.Equal(t, "PROMOTION_STAR_BATCH_ACCESS_DENIED", denied["code"])
+		assert.Equal(t, "Unauthorized, insufficient privileges", denied["message"])
+		assert.NotContains(t, denied, "data", "object access denial must not expose batch data")
+		assert.NotContains(t, response.Body.String(), preview.Batch.SnapshotHash)
+	}
 	response = promotionStarAPIRequest(engine, http.MethodGet, batchPath+"?p=2&page_size=2", token, "", "")
 	page := promotionStarAPIBatchPage(t, response)
 	assert.Len(t, page.Items, 2)
@@ -757,6 +766,211 @@ func TestPromotionStarReviewBatchSnapshotAndProofSecurity(t *testing.T) {
 	assert.EqualValues(t, 1, ledgerCount, "fresh proofs cannot duplicate a completed batch")
 }
 
+func TestPromotionStarReviewBatchRefundPreviewDependencies(t *testing.T) {
+	for _, tc := range []struct {
+		name                   string
+		originalState          string
+		selectOriginal         bool
+		unsettledOriginal      bool
+		noProfile              bool
+		processOriginal        bool
+		suspendProfile         bool
+		priorRefund            string
+		refunds                []string
+		refundBeforeSettlement bool
+		action                 string
+		originalReason         string
+		reasons                []string
+		refundTotal            string
+		refunded               string
+	}{
+		{
+			name: "same_batch_cumulative_cap_skips_excess_without_spending_remainder", originalState: model.PromotionStarEventReview, selectOriginal: true,
+			refunds: []string{"60", "60", "40"}, reasons: []string{"", "refund_exceeded", ""}, refundTotal: "160", refunded: "100",
+		},
+		{
+			name: "review_original_not_selected", originalState: model.PromotionStarEventReview,
+			refunds: []string{"10"}, reasons: []string{"original_unsettled"}, refundTotal: "10", refunded: "0",
+		},
+		{
+			name: "selected_original_has_no_settlement", originalState: model.PromotionStarEventReview, selectOriginal: true, unsettledOriginal: true,
+			originalReason: "unsettled", refunds: []string{"10"}, reasons: []string{"original_unsettled"}, refundTotal: "10", refunded: "0",
+		},
+		{
+			name: "pending_original", originalState: model.PromotionStarEventPending,
+			refunds: []string{"40"}, reasons: []string{""}, refundTotal: "40", refunded: "40",
+		},
+		{
+			name: "processed_original_keeps_historical_eligibility_after_suspension", originalState: model.PromotionStarEventPending, processOriginal: true, suspendProfile: true, priorRefund: "80",
+			refunds: []string{"30", "20"}, reasons: []string{"refund_exceeded", ""}, refundTotal: "50", refunded: "100",
+		},
+		{
+			name: "ignored_original_without_rule", originalState: model.PromotionStarEventIgnored, noProfile: true,
+			refunds: []string{"40"}, reasons: []string{""}, refundTotal: "40", refunded: "40",
+		},
+		{
+			name: "same_batch_original_becomes_ignored", originalState: model.PromotionStarEventReview, selectOriginal: true, noProfile: true,
+			refunds: []string{"40"}, reasons: []string{""}, refundTotal: "40", refunded: "40",
+		},
+		{
+			name: "refund_precedes_original_settlement", originalState: model.PromotionStarEventPending, refundBeforeSettlement: true,
+			refunds: []string{"10"}, reasons: []string{"not_eligible"}, refundTotal: "10", refunded: "0",
+		},
+		{
+			name: "exclude_does_not_require_refund_dependencies", originalState: model.PromotionStarEventReview, refundBeforeSettlement: true, action: model.PromotionStarReviewActionExclude,
+			refunds: []string{"150"}, reasons: []string{""}, refundTotal: "150", refunded: "0",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine := setupPromotionStarAPI(t)
+			admin, identity, token := promotionStarAPIUser(t, common.RoleAdminUser, 0)
+			promoter, _, _ := promotionStarAPIUser(t, common.RoleCommonUser, 0)
+			invitee, _, _ := promotionStarAPIUser(t, common.RoleCommonUser, promoter.Id)
+			at := time.Date(2020, 1, 2, 12, 0, 0, 0, time.UTC).UnixMilli()
+			if !tc.noProfile {
+				_, err := model.SetPromotionStarProfile(model.PromotionStarProfileInput{UserID: promoter.Id, Status: model.PromotionStarStatusActive,
+					RateBPS: 1000, EffectiveAtMS: at - 1, OperatorID: admin.Id, Reason: "Historical review profile"})
+				require.NoError(t, err)
+			}
+			settledAt := at
+			if tc.unsettledOriginal {
+				settledAt = 0
+			}
+			original, err := model.RecordPromotionStarEvent(nil, model.PromotionStarEventInput{EventKey: fmt.Sprintf("batch-dependency-original-%d", promoter.Id), UserID: invitee.Id,
+				Kind: model.PromotionStarKindConsumption, Source: model.PromotionStarSourceWalletUsage, Quota: "100", State: tc.originalState, SettledAtMS: settledAt})
+			require.NoError(t, err)
+			if tc.priorRefund != "" {
+				_, err := model.RecordPromotionStarEvent(nil, model.PromotionStarEventInput{EventKey: fmt.Sprintf("batch-dependency-prior-%d", promoter.Id), UserID: invitee.Id,
+					Kind: model.PromotionStarKindRefund, Source: model.PromotionStarSourceWalletUsage, OriginalEventKey: original.EventKey,
+					Quota: tc.priorRefund, State: model.PromotionStarEventPending, SettledAtMS: at + 1})
+				require.NoError(t, err)
+			}
+			if tc.processOriginal {
+				require.NoError(t, model.ProcessPromotionStarEvents(100))
+			}
+			if tc.suspendProfile {
+				_, err := model.SetPromotionStarProfile(model.PromotionStarProfileInput{UserID: promoter.Id, Status: model.PromotionStarStatusSuspended,
+					RateBPS: 1000, EffectiveAtMS: at + 1, OperatorID: admin.Id, Reason: "Suspend after historical settlement"})
+				require.NoError(t, err)
+			}
+			original, err = model.GetPromotionStarEventByID(original.ID)
+			require.NoError(t, err)
+			if tc.processOriginal {
+				assert.Equal(t, model.PromotionStarEventProcessed, original.State)
+			}
+			before := map[int64]model.PromotionStarEvent{original.ID: *original}
+			var selected []*model.PromotionStarEvent
+			var reasons []string
+			if tc.selectOriginal {
+				selected = append(selected, original)
+				reasons = append(reasons, tc.originalReason)
+			}
+			for i, quota := range tc.refunds {
+				refundAt := at + 2 + int64(i)
+				if tc.refundBeforeSettlement {
+					refundAt = at - 1
+				}
+				refund, err := model.RecordPromotionStarEvent(nil, model.PromotionStarEventInput{EventKey: fmt.Sprintf("batch-dependency-refund-%d-%d", promoter.Id, i), UserID: invitee.Id,
+					Kind: model.PromotionStarKindRefund, Source: model.PromotionStarSourceWalletUsage, OriginalEventKey: original.EventKey,
+					Quota: quota, State: model.PromotionStarEventReview, SettledAtMS: refundAt})
+				require.NoError(t, err)
+				before[refund.ID] = *refund
+				selected = append(selected, refund)
+				reasons = append(reasons, tc.reasons[i])
+			}
+			action := tc.action
+			if action == "" {
+				action = model.PromotionStarReviewActionConfirm
+			}
+			ids := make([]int64, 0, len(selected))
+			for _, event := range selected {
+				ids = append(ids, event.ID)
+			}
+			slices.Reverse(ids)
+			payload, err := common.Marshal(map[string]any{"selection": "ids", "event_ids": ids, "action": action, "reason": "Verify refund dependencies"})
+			require.NoError(t, err)
+			preview := promotionStarAPIBatchPage(t, promotionStarAPIRequest(engine, http.MethodPost, "/api/promotion-star/admin/review-batches/preview", token, "", string(payload)))
+			require.Len(t, preview.Items, len(selected))
+			eligibleCount := 0
+			for i, item := range preview.Items {
+				assert.Equal(t, selected[i].ID, item.EventID, "execution order is consumption first, then refund ID, not input order")
+				assert.Equal(t, selected[i].State, item.State, "simulation must not overwrite the frozen event state")
+				assert.Equal(t, selected[i].Quota, item.Quota)
+				assert.Equal(t, reasons[i], item.IneligibleReason)
+				assert.Equal(t, reasons[i] == "", item.CanConfirm)
+				assert.Equal(t, reasons[i] == "", item.Eligible)
+				if reasons[i] == "" {
+					eligibleCount++
+				}
+			}
+			assert.Equal(t, eligibleCount, preview.Batch.EligibleCount)
+			assert.Equal(t, len(selected)-eligibleCount, preview.Batch.IneligibleCount)
+			assert.Equal(t, tc.refundTotal, preview.Batch.RefundQuota, "selected totals include refunds that cannot be confirmed")
+			consumptionQuota := "0"
+			if tc.selectOriginal {
+				consumptionQuota = "100"
+			}
+			assert.Equal(t, consumptionQuota, preview.Batch.ConsumptionQuota)
+			for id, event := range before {
+				stored, err := model.GetPromotionStarEventByID(id)
+				require.NoError(t, err)
+				assert.Equal(t, event, *stored, "preview must not mutate consumption, refund or cumulative accounting facts")
+			}
+			operationContext := service.PromotionStarReviewBatchContext{BatchID: preview.Batch.ID, SnapshotHash: preview.Batch.SnapshotHash, Action: action, Reason: preview.Batch.Reason}
+			proof := promotionStarAPIProof(t, identity, service.VerificationScopePromotionStarReviewBatch, operationContext)
+			body, err := common.Marshal(map[string]any{"snapshot_hash": preview.Batch.SnapshotHash, "action": action, "reason": preview.Batch.Reason})
+			require.NoError(t, err)
+			response := promotionStarAPIRequest(engine, http.MethodPost, fmt.Sprintf("/api/promotion-star/admin/review-batches/%d/execute", preview.Batch.ID), token, proof, string(body))
+			result := promotionStarAPIBatchPage(t, response)
+			assert.Contains(t, response.Body.String(), `"success":true`, "unchanged dependencies must not produce known per-item failures")
+			assert.Equal(t, model.PromotionStarReviewBatchCompleted, result.Batch.Status)
+			assert.Equal(t, eligibleCount, result.Batch.SuccessCount)
+			assert.Equal(t, len(selected)-eligibleCount, result.Batch.SkipCount)
+			assert.Zero(t, result.Batch.FailCount)
+			assert.Zero(t, result.Batch.RemainingCount)
+			require.Len(t, result.Items, len(selected))
+			originalState := original.State
+			if tc.selectOriginal && tc.originalReason == "" {
+				originalState = model.PromotionStarEventPending
+				if action == model.PromotionStarReviewActionExclude || original.RuleID == 0 {
+					originalState = model.PromotionStarEventIgnored
+				}
+			}
+			for i, item := range result.Items {
+				assert.Equal(t, preview.Items[i].State, item.State)
+				assert.Equal(t, preview.Items[i].IneligibleReason, item.IneligibleReason)
+				stored, err := model.GetPromotionStarEventByID(item.EventID)
+				require.NoError(t, err)
+				if reasons[i] != "" {
+					assert.Equal(t, model.PromotionStarReviewResultSkip, item.Result)
+					assert.Equal(t, reasons[i], item.ResultCode)
+					assert.Equal(t, model.PromotionStarEventReview, stored.State)
+					assert.NotContains(t, stored.InternalEvidence, "Administrator")
+					continue
+				}
+				assert.Equal(t, model.PromotionStarReviewResultSuccess, item.Result)
+				assert.Equal(t, "applied", item.ResultCode)
+				state := model.PromotionStarEventPending
+				if action == model.PromotionStarReviewActionExclude || originalState == model.PromotionStarEventIgnored {
+					state = model.PromotionStarEventIgnored
+				}
+				assert.Equal(t, state, stored.State)
+				assert.Equal(t, state, item.ResultState)
+				if stored.Kind == model.PromotionStarKindRefund && state == model.PromotionStarEventIgnored {
+					assert.Equal(t, "0", stored.CommissionQuota, "refunds against ignored consumption remain ignored")
+				}
+			}
+			storedOriginal, err := model.GetPromotionStarEventByID(original.ID)
+			require.NoError(t, err)
+			assert.Equal(t, tc.refunded, storedOriginal.RefundedQuota)
+			assert.Equal(t, originalState, storedOriginal.State)
+			var storedPromoter model.User
+			require.NoError(t, model.DB.First(&storedPromoter, promoter.Id).Error)
+			assert.Zero(t, storedPromoter.Quota, "review changes statistical commission facts only, never wallet funds")
+		})
+	}
+}
+
 func TestPromotionStarReviewBatchPartialOutcomesAndResume(t *testing.T) {
 	engine := setupPromotionStarAPI(t)
 	admin, identity, token := promotionStarAPIUser(t, common.RoleAdminUser, 0)
@@ -772,18 +986,32 @@ func TestPromotionStarReviewBatchPartialOutcomesAndResume(t *testing.T) {
 	blocked, err := model.RecordPromotionStarEvent(nil, model.PromotionStarEventInput{EventKey: fmt.Sprintf("batch-blocked-%d", promoter.Id), UserID: invitee.Id,
 		Kind: model.PromotionStarKindConsumption, Source: model.PromotionStarSourceWalletUsage, Quota: "70", State: model.PromotionStarEventReview, SettledAtMS: at})
 	require.NoError(t, err)
+	concurrentOriginal, err := model.RecordPromotionStarEvent(nil, model.PromotionStarEventInput{EventKey: fmt.Sprintf("batch-concurrent-original-%d", promoter.Id), UserID: invitee.Id,
+		Kind: model.PromotionStarKindConsumption, Source: model.PromotionStarSourceWalletUsage, Quota: "100", State: model.PromotionStarEventPending, SettledAtMS: at})
+	require.NoError(t, err)
 	var refunds []*model.PromotionStarEvent
-	for i, input := range []struct{ original, quota string }{{original.EventKey, "30"}, {original.EventKey, "80"}, {blocked.EventKey, "10"}} {
+	for i, input := range []struct{ original, quota string }{{original.EventKey, "30"}, {original.EventKey, "80"}, {blocked.EventKey, "10"}, {concurrentOriginal.EventKey, "80"}} {
 		refund, err := model.RecordPromotionStarEvent(nil, model.PromotionStarEventInput{EventKey: fmt.Sprintf("batch-refund-%d-%d", promoter.Id, i), UserID: invitee.Id,
 			Kind: model.PromotionStarKindRefund, Source: model.PromotionStarSourceWalletUsage, OriginalEventKey: input.original, Quota: input.quota, State: model.PromotionStarEventReview, SettledAtMS: at + 1})
 		require.NoError(t, err)
 		refunds = append(refunds, refund)
 	}
-	previewBody := fmt.Sprintf(`{"selection":"ids","event_ids":[%d,%d,%d,%d],"action":"confirm","reason":"Verify refunds against frozen original"}`, refunds[2].ID, refunds[1].ID, refunds[0].ID, original.ID)
+	previewBody := fmt.Sprintf(`{"selection":"ids","event_ids":[%d,%d,%d,%d,%d],"action":"confirm","reason":"Verify refunds against frozen original"}`, refunds[3].ID, refunds[2].ID, refunds[1].ID, refunds[0].ID, original.ID)
 	preview := promotionStarAPIBatchPage(t, promotionStarAPIRequest(engine, http.MethodPost, "/api/promotion-star/admin/review-batches/preview", token, "", previewBody))
-	require.Len(t, preview.Items, 4)
+	require.Len(t, preview.Items, 5)
 	assert.Equal(t, original.ID, preview.Items[0].EventID, "original consumption must be applied before every selected refund")
-	assert.Equal(t, "120", preview.Batch.RefundQuota)
+	assert.Equal(t, "200", preview.Batch.RefundQuota)
+	assert.Equal(t, 3, preview.Batch.EligibleCount)
+	assert.Equal(t, 2, preview.Batch.IneligibleCount)
+	assert.Equal(t, "refund_exceeded", preview.Items[2].IneligibleReason)
+	assert.Equal(t, "original_unsettled", preview.Items[3].IneligibleReason)
+	assert.True(t, preview.Items[4].Eligible, "a later refund must fit its original when the preview is created")
+	// Another settlement consumes capacity after preview without changing the
+	// selected refund's own snapshot. Execution must still validate live totals.
+	_, err = model.RecordPromotionStarEvent(nil, model.PromotionStarEventInput{EventKey: fmt.Sprintf("batch-concurrent-capacity-%d", promoter.Id), UserID: invitee.Id,
+		Kind: model.PromotionStarKindRefund, Source: model.PromotionStarSourceWalletUsage, OriginalEventKey: concurrentOriginal.EventKey,
+		Quota: "30", State: model.PromotionStarEventPending, SettledAtMS: at + 1})
+	require.NoError(t, err)
 	batchPath := fmt.Sprintf("/api/promotion-star/admin/review-batches/%d", preview.Batch.ID)
 	operationContext := service.PromotionStarReviewBatchContext{BatchID: preview.Batch.ID, SnapshotHash: preview.Batch.SnapshotHash, Action: "confirm", Reason: preview.Batch.Reason}
 	payload, err := common.Marshal(operationContext)
@@ -801,7 +1029,7 @@ func TestPromotionStarReviewBatchPartialOutcomesAndResume(t *testing.T) {
 	assert.Equal(t, model.PromotionStarReviewBatchPaused, paused.Batch.Status)
 	assert.Positive(t, paused.Batch.AuthorizedAtMS)
 	assert.Zero(t, paused.Batch.ProcessedCount)
-	assert.Equal(t, 4, paused.Batch.RemainingCount)
+	assert.Equal(t, 5, paused.Batch.RemainingCount)
 	polled := promotionStarAPIBatchPage(t, promotionStarAPIRequest(engine, http.MethodGet, batchPath, token, "", ""))
 	assert.Equal(t, paused.Batch.Status, polled.Batch.Status, "the committed authorized checkpoint survives the disconnected request")
 	assert.Equal(t, paused.Batch.AuthorizedAtMS, polled.Batch.AuthorizedAtMS)
@@ -815,9 +1043,10 @@ func TestPromotionStarReviewBatchPartialOutcomesAndResume(t *testing.T) {
 	assert.Contains(t, response.Body.String(), `"success":false`, "per-item failures cannot be masked by outer API success")
 	assert.Contains(t, response.Body.String(), "PROMOTION_STAR_BATCH_PARTIAL")
 	assert.Equal(t, model.PromotionStarReviewBatchCompleted, result.Batch.Status)
-	assert.Equal(t, 4, result.Batch.ProcessedCount)
+	assert.Equal(t, 5, result.Batch.ProcessedCount)
 	assert.Equal(t, 2, result.Batch.SuccessCount)
-	assert.Equal(t, 2, result.Batch.FailCount)
+	assert.Equal(t, 2, result.Batch.SkipCount)
+	assert.Equal(t, 1, result.Batch.FailCount)
 	assert.Zero(t, result.Batch.RemainingCount)
 	codes := map[int64]string{}
 	for _, item := range result.Items {
@@ -827,6 +1056,10 @@ func TestPromotionStarReviewBatchPartialOutcomesAndResume(t *testing.T) {
 	assert.Equal(t, "applied", codes[refunds[0].ID])
 	assert.Equal(t, "refund_exceeded", codes[refunds[1].ID])
 	assert.Equal(t, "original_unsettled", codes[refunds[2].ID])
+	assert.Equal(t, "refund_exceeded", codes[refunds[3].ID])
+	assert.Equal(t, model.PromotionStarReviewResultSkip, result.Items[2].Result, "refund bounds known at preview are skipped")
+	assert.Equal(t, model.PromotionStarReviewResultSkip, result.Items[3].Result, "original review dependencies known at preview are skipped")
+	assert.Equal(t, model.PromotionStarReviewResultFail, result.Items[4].Result, "capacity changed after preview must preserve the partial-failure contract")
 	stored, err := model.GetPromotionStarEventByID(original.ID)
 	require.NoError(t, err)
 	assert.Equal(t, "100", stored.Quota)
@@ -835,16 +1068,20 @@ func TestPromotionStarReviewBatchPartialOutcomesAndResume(t *testing.T) {
 	for _, refund := range refunds[1:] {
 		stored, err := model.GetPromotionStarEventByID(refund.ID)
 		require.NoError(t, err)
-		assert.Equal(t, model.PromotionStarEventReview, stored.State, "failed items must roll their entire transition back")
+		assert.Equal(t, model.PromotionStarEventReview, stored.State, "skipped or failed items must not retain any transition")
 		assert.NotContains(t, stored.InternalEvidence, "Administrator")
 	}
+	stored, err = model.GetPromotionStarEventByID(concurrentOriginal.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "30", stored.RefundedQuota, "a live-capacity rejection must not reserve any additional refund")
+	assert.Equal(t, "3", stored.ReversedCommissionQuota)
 	require.NoError(t, model.ProcessPromotionStarEvents(100))
 	var entries []model.PromotionStarLedgerEntry
 	require.NoError(t, model.DB.Where("user_id = ?", promoter.Id).Find(&entries).Error)
-	require.Len(t, entries, 2)
+	require.Len(t, entries, 4)
 	totals, err := model.GetPromotionStarSummary(promoter.Id, model.PromotionStarQuery{})
 	require.NoError(t, err)
-	assert.Equal(t, "7", totals.NetCommissionQuota)
+	assert.Equal(t, "14", totals.NetCommissionQuota)
 	var storedPromoter model.User
 	require.NoError(t, model.DB.First(&storedPromoter, promoter.Id).Error)
 	assert.Zero(t, storedPromoter.Quota, "review must never move wallet funds")
@@ -853,7 +1090,7 @@ func TestPromotionStarReviewBatchPartialOutcomesAndResume(t *testing.T) {
 	assert.Contains(t, response.Body.String(), `"success":false`)
 	require.NoError(t, model.ProcessPromotionStarEvents(100))
 	require.NoError(t, model.DB.Where("user_id = ?", promoter.Id).Find(&entries).Error)
-	assert.Len(t, entries, 2, "resuming materialized results does not duplicate commissions")
+	assert.Len(t, entries, 4, "resuming materialized results does not duplicate commissions")
 	var audits []model.AuditLog
 	require.NoError(t, model.LOG_DB.Where("user_id = ? AND action = ?", admin.Id, "promotion_star.review_batch.execute").Find(&audits).Error)
 	require.NotEmpty(t, audits)
@@ -1176,6 +1413,12 @@ func TestPromotionStarReviewBatchRechecksCurrentAuthorityForEveryItem(t *testing
 			response := promotionStarAPIRequest(engine, http.MethodPost, fmt.Sprintf("/api/promotion-star/admin/review-batches/%d/execute", preview.Batch.ID), token, proof, body)
 			assert.Contains(t, response.Body.String(), `"success":false`)
 			assert.NotContains(t, response.Body.String(), preview.Batch.SnapshotHash, "revoked sessions cannot read batch details")
+			denied := promotionStarAPIRequest(engine, http.MethodGet, fmt.Sprintf("/api/promotion-star/admin/review-batches/%d", preview.Batch.ID), token, "", "")
+			assert.Contains(t, []int{http.StatusUnauthorized, http.StatusForbidden}, denied.Code)
+			assert.NotContains(t, denied.Body.String(), "PROMOTION_STAR_BATCH_ACCESS_DENIED", "current role and session failures must remain fail-closed, not object access denials")
+			var envelope map[string]any
+			require.NoError(t, common.Unmarshal(denied.Body.Bytes(), &envelope))
+			assert.NotContains(t, envelope, "data")
 			var batch model.PromotionStarReviewBatch
 			require.NoError(t, model.DB.First(&batch, preview.Batch.ID).Error)
 			assert.Equal(t, 1, batch.ProcessedCount)

@@ -298,7 +298,6 @@ func RefundTaskQuota(ctx context.Context, task *model.Task, reason string, trace
 		finishPromotionWalletRefund(promotionKey, refundKey, quota, false)
 		return false
 	}
-	finishPromotionWalletRefund(promotionKey, refundKey, quota, true)
 
 	// 2. 退还令牌额度
 	taskAdjustTokenQuota(ctx, task, -quota)
@@ -325,14 +324,23 @@ func RefundTaskQuota(ctx context.Context, task *model.Task, reason string, trace
 	// 5. 资金退款完成后再清除持久化标记。
 	// 回写失败必须显式告警，避免漏掉潜在的重复退款风险。
 	task.Quota = 0
+	fundingApplied := true
 	if err := task.UpdateQuota(); err != nil {
 		trace.Invalidate("Refund succeeded but task quota persistence failed")
+		fundingApplied = trace == nil
 		logger.LogError(ctx, common.LogText("refund succeeded but clearing the task quota failed, task %s: %s", task.TaskID, err.Error()))
-	} else if refundKey != "" {
-		trace.Seal(quota, true)
 	} else {
-		trace.Seal(0, true)
+		finalQuota := 0
+		if refundKey != "" {
+			finalQuota = quota
+		}
+		if err := trace.Seal(finalQuota, true); err != nil {
+			fundingApplied = false
+		}
 	}
+	// Promotion evidence must be complete before releasing a commission reversal.
+	// Evidence failure never undoes or retries an accepted wallet refund.
+	finishPromotionWalletRefund(promotionKey, refundKey, quota, fundingApplied)
 	return true
 }
 

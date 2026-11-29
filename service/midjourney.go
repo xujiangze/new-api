@@ -138,7 +138,6 @@ func RefundMidjourneyQuota(ctx context.Context, task *model.Midjourney, reason s
 		finishPromotionWalletRefund(promotionKey, refundKey, quota, false)
 		return false
 	}
-	finishPromotionWalletRefund(promotionKey, refundKey, quota, true)
 
 	if task.TokenId > 0 {
 		tokenKey := resolveTokenKey(ctx, task.TokenId, task.MjId)
@@ -166,14 +165,23 @@ func RefundMidjourneyQuota(ctx context.Context, task *model.Midjourney, reason s
 	})
 
 	task.Quota = 0
+	fundingApplied := true
 	if err := task.UpdateBillingState(); err != nil {
 		trace.Invalidate("Midjourney refund succeeded but quota persistence failed")
+		fundingApplied = trace == nil
 		logger.LogError(ctx, common.LogText("Midjourney refund succeeded but clearing the quota failed, task %s: %s", task.MjId, err.Error()))
-	} else if refundKey != "" {
-		trace.Seal(quota, true)
 	} else {
-		trace.Seal(0, true)
+		finalQuota := 0
+		if refundKey != "" {
+			finalQuota = quota
+		}
+		if err := trace.Seal(finalQuota, true); err != nil {
+			fundingApplied = false
+		}
 	}
+	// Promotion evidence must be complete before releasing a commission reversal.
+	// Evidence failure never undoes or retries an accepted wallet refund.
+	finishPromotionWalletRefund(promotionKey, refundKey, quota, fundingApplied)
 	return true
 }
 

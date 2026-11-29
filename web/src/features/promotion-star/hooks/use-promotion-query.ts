@@ -16,10 +16,14 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { isAxiosError } from 'axios'
 import { createContext, useContext } from 'react'
 
-import { getServerErrorStatus } from '@/lib/server-error-message'
+import {
+  getServerErrorSources,
+  getServerErrorStatus,
+} from '@/lib/server-error-message'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { canViewPromotion } from '../lib/access'
@@ -41,15 +45,30 @@ export function usePromotionAccess(): PromotionAccessContext {
   return access
 }
 
+export function isPromotionBatchAccessDenied(error: unknown): boolean {
+  return (
+    getServerErrorStatus(error) === 403 &&
+    getServerErrorSources(error).some(
+      (source) =>
+        isAxiosError<{ code?: string }>(source) &&
+        source.response?.status === 403 &&
+        source.response.data?.code === 'PROMOTION_STAR_BATCH_ACCESS_DENIED'
+    )
+  )
+}
+
 export function usePromotionQuery<T>(
   key: readonly unknown[],
   query: (signal: AbortSignal) => Promise<T>,
-  enabled = true
+  enabled = true,
+  options: { batchAccessId?: number } = {}
 ) {
   const access = usePromotionAccess()
+  const client = useQueryClient()
+  const queryKey = ['promotion-star', access.actorId, access.scope, ...key]
   return useQuery({
-    queryKey: ['promotion-star', access.actorId, access.scope, ...key],
-    queryFn: async ({ signal }) => {
+    queryKey,
+    queryFn: async ({ signal, queryKey: activeKey }) => {
       const user = useAuthStore.getState().auth.user
       if (
         user?.id !== access.actorId ||
@@ -69,7 +88,42 @@ export function usePromotionQuery<T>(
         }
         return data
       } catch (error) {
-        if (getServerErrorStatus(error) === 403) access.deny()
+        if (signal.aborted) throw error
+        const status = getServerErrorStatus(error)
+        if (
+          access.scope === 'admin' &&
+          options.batchAccessId !== undefined &&
+          isPromotionBatchAccessDenied(error)
+        ) {
+          const pages = client.getQueryCache().findAll({
+            queryKey: [
+              'promotion-star',
+              access.actorId,
+              access.scope,
+              'review-batch',
+              options.batchAccessId,
+            ],
+          })
+          for (const page of pages) {
+            // Cancellation can restore old data, so cancel before erasing it.
+            if (page.queryKey !== activeKey) {
+              void page.cancel({ revert: true })
+            }
+            if (page.getObserversCount() === 0 && page.queryKey !== activeKey) {
+              client.getQueryCache().remove(page)
+              continue
+            }
+            // Preserve active observers and the denial so Retry cannot remount-loop.
+            page.setState({
+              data: undefined,
+              dataUpdatedAt: 0,
+              error: error as Error,
+              status: 'error',
+            })
+          }
+        } else if (status === 403 || status === 401) {
+          access.deny()
+        }
         throw error
       }
     },

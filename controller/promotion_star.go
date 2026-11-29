@@ -497,6 +497,8 @@ func promotionStarMutationContext(c *gin.Context, scope, targetKey string, targe
 func promotionStarError(c *gin.Context, err error) {
 	status, code, message := http.StatusInternalServerError, "PROMOTION_STAR_INTERNAL_ERROR", "Please try again later."
 	switch {
+	case errors.Is(err, model.ErrPromotionStarBatchAccessDenied):
+		status, code, message = http.StatusForbidden, "PROMOTION_STAR_BATCH_ACCESS_DENIED", "Unauthorized, insufficient privileges"
 	case errors.Is(err, model.ErrPromotionStarForbidden):
 		status, code, message = http.StatusForbidden, "PROMOTION_STAR_FORBIDDEN", "Unauthorized, insufficient privileges"
 	case errors.Is(err, model.ErrPromotionStarInvalid):
